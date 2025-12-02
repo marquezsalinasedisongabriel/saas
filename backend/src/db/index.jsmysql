@@ -1,0 +1,412 @@
+// /src/db/index.js
+import mysql from 'mysql2/promise'
+import path from 'path'
+import fs from 'fs'
+import { fileURLToPath } from 'url'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname  = path.dirname(__filename)
+
+// ================== POOL MYSQL REAL ==================
+const baseConfig = {
+  host: process.env.DB_HOST || '127.0.0.1',
+  port: Number(process.env.DB_PORT || 3306),
+  user: process.env.DB_USER || 'wa_user',
+  password: process.env.DB_PASS || '',
+  database: process.env.DB_NAME || 'wa_platinum',
+  waitForConnections: true,
+  connectionLimit: 10,
+  charset: 'utf8mb4',
+  dateStrings: true,   // DATETIME como string
+  timezone: 'Z',
+  multipleStatements: true, // para bloques de CREATE TABLE; OJO con triggers (ver más abajo)
+  namedPlaceholders: true,  
+}
+
+const mysqlPool = mysql.createPool(baseConfig)
+
+// ---- helper para ejecutar SQL como UNA sola sentencia (necesario para TRIGGER) ----
+async function queryOneShot(sql, params = []) {
+  // ejecuta con multipleStatements: false para no romper los ';' internos del BEGIN...END
+  const conn = await mysql.createConnection({ ...baseConfig, multipleStatements: false, namedPlaceholders: true, })
+  try {
+    const [rows] = await conn.query(sql, params)
+    return rows
+  } finally {
+    await conn.end()
+  }
+}
+
+// ================== Adapter unificado ==================
+export const db = {
+  driver: 'mysql',
+  pool: mysqlPool,
+
+  // passthrough (por compatibilidad si ya usas db.query)
+  async query(sql, params = []) {
+    return mysqlPool.query(sql, params)
+  },
+
+  // múltiples sentencias (migraciones sin triggers)
+  async exec(sql) {
+    const [res] = await mysqlPool.query(sql)
+    return res
+  },
+
+  // INSERT/UPDATE/DELETE
+  async run(sql, params = []) {
+    const [res] = await mysqlPool.execute(sql, params)
+    return { lastID: res.insertId, changes: res.affectedRows }
+  },
+
+  // un registro
+  async get(sql, params = []) {
+    const [rows] = await mysqlPool.execute(sql, params)
+    return rows?.[0] ?? null
+  },
+
+  // varios registros
+  async all(sql, params = []) {
+    const [rows] = await mysqlPool.execute(sql, params)
+    return rows
+  },
+
+  // “prepare” de compatibilidad mínima (mismo shape que better-sqlite3)
+  prepare(sql) {
+    return {
+      run:  (p = []) => this.run(sql, p),
+      get:  (p = []) => this.get(sql, p),
+      all:  (p = []) => this.all(sql, p),
+    }
+  },
+}
+
+export const isMySQL  = true
+export const isSQLite = false
+
+// === Carpeta de auth de Baileys (independiente de la DB) ===
+export const authDir = path.join(process.cwd(), 'auth_info_baileys')
+if (!fs.existsSync(authDir)) fs.mkdirSync(authDir, { recursive: true })
+
+// ================== Helpers de migración idempotente ==================
+const DB_NAME = process.env.DB_NAME || 'wa_platinum'
+
+async function columnExists(table, column) {
+  const [rows] = await db.query(
+    `SELECT 1 FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1`,
+    [DB_NAME, table, column]
+  )
+  return rows.length > 0
+}
+
+async function ensureColumn(table, addColumnDDL /* e.g. `ADD COLUMN status TEXT DEFAULT 'queued'` */) {
+  const col = addColumnDDL.replace(/ADD\s+COLUMN\s+/i,'').trim().split(/\s+/)[0].replace(/`/g,'')
+  if (!(await columnExists(table, col))) {
+    await db.query(`ALTER TABLE \`${table}\` ${addColumnDDL}`)
+  }
+}
+
+async function indexExists(table, indexName) {
+  const [rows] = await db.query(
+    `SELECT 1 FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME=? LIMIT 1`,
+    [DB_NAME, table, indexName]
+  )
+  return rows.length > 0
+}
+
+async function createIndexIfNotExists(table, indexName, createSQL /* WITHOUT IF NOT EXISTS */) {
+  if (!(await indexExists(table, indexName))) {
+    await db.query(createSQL)
+  }
+}
+
+async function triggerExists(triggerName) {
+  const [rows] = await db.query(
+    `SELECT 1 FROM information_schema.TRIGGERS
+     WHERE TRIGGER_SCHEMA=? AND TRIGGER_NAME=? LIMIT 1`,
+    [DB_NAME, triggerName]
+  )
+  return rows.length > 0
+}
+
+// ================== Migraciones ==================
+export async function migrate() {
+  // --- TABLAS BASE (usa exec con multipleStatements) ---
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS mail_jobs (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      email_to VARCHAR(255) NOT NULL,
+      subject VARCHAR(255) NOT NULL,
+      body_html MEDIUMTEXT,
+      body_text TEXT,
+      attachments_json JSON,
+      status VARCHAR(32) NOT NULL DEFAULT 'pending',
+      error_msg TEXT,
+      sent_at DATETIME NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS mail_settings (
+      id TINYINT UNSIGNED PRIMARY KEY,
+      smtp_host VARCHAR(255) NOT NULL,
+      smtp_port INT NOT NULL,
+      smtp_user VARCHAR(255) NOT NULL,
+      smtp_pass VARCHAR(255) NOT NULL,
+      from_email VARCHAR(255) NOT NULL,
+      secure TINYINT(1) NOT NULL DEFAULT 0,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS templates (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(190) NOT NULL,
+      content MEDIUMTEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jobs (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      phone VARCHAR(32),
+      data_json JSON NOT NULL,
+      status VARCHAR(32) NOT NULL DEFAULT 'pending',
+      error_msg TEXT,
+      sent_at DATETIME NULL,
+      wa_status VARCHAR(32),
+      delivered_at DATETIME NULL,
+      read_at DATETIME NULL,
+      message_id VARCHAR(190),
+      wa_account_id BIGINT UNSIGNED,
+      sent_by BIGINT UNSIGNED,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(190) NOT NULL,
+      email VARCHAR(190) NOT NULL UNIQUE,
+      password_hash VARCHAR(255) NOT NULL,
+      role VARCHAR(64) NOT NULL DEFAULT 'operativo',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS batches (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      user_id BIGINT UNSIGNED NOT NULL,
+      name VARCHAR(190),
+      template MEDIUMTEXT NOT NULL,
+      source_file VARCHAR(255),
+      total INT DEFAULT 0,
+      sent INT DEFAULT 0,
+      failed INT DEFAULT 0,
+      status VARCHAR(32) DEFAULT 'pending',
+      per_delay_sec INT DEFAULT 60,
+      wa_account_id BIGINT UNSIGNED,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      batch_id BIGINT UNSIGNED NOT NULL,
+      user_id BIGINT UNSIGNED NOT NULL,
+      to_number VARCHAR(32) NOT NULL,
+      payload_json JSON,
+      body_rendered MEDIUMTEXT,
+      status VARCHAR(32) DEFAULT 'queued',
+      error TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      sent_at DATETIME NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_threads (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      phone VARCHAR(32) NOT NULL,
+      name VARCHAR(190),
+      last_message MEDIUMTEXT,
+      last_direction VARCHAR(16),
+      last_at DATETIME,
+      unread_count INT DEFAULT 0,
+      assigned_to BIGINT UNSIGNED,
+      customer_type VARCHAR(64),
+      budget VARCHAR(64),
+      status VARCHAR(32),
+      notes MEDIUMTEXT,
+      created_by BIGINT UNSIGNED,
+      updated_at DATETIME NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      bot_enabled TINYINT(1) DEFAULT 0,
+      bot_mode VARCHAR(32) DEFAULT 'faq',
+      wa_account_id BIGINT UNSIGNED,
+      origin_wa_account_id BIGINT UNSIGNED,
+      lead_id BIGINT UNSIGNED
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      thread_id BIGINT UNSIGNED NOT NULL,
+      user_id BIGINT UNSIGNED,
+      direction VARCHAR(16) NOT NULL,
+      text MEDIUMTEXT,
+      wa_message_id VARCHAR(190),
+      wa_status VARCHAR(32),
+      wa_account_id BIGINT UNSIGNED,
+      from_bot TINYINT(1) DEFAULT 0,
+      media_kind VARCHAR(32),
+      media_path VARCHAR(255),
+      media_mime VARCHAR(127),
+      media_size BIGINT UNSIGNED,
+      duration_ms INT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS wa_accounts (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      label VARCHAR(120) NOT NULL,
+      phone VARCHAR(20) NOT NULL UNIQUE,
+      provider VARCHAR(32) NOT NULL DEFAULT 'baileys',
+      config_json JSON,
+      status VARCHAR(32) DEFAULT 'inactive',
+      rate_limit_per_min INT DEFAULT 20,
+      active TINYINT(1) DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS wa_account_users (
+      wa_account_id BIGINT UNSIGNED NOT NULL,
+      user_id BIGINT UNSIGNED NOT NULL,
+      role VARCHAR(64) DEFAULT 'agent',
+      PRIMARY KEY (wa_account_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS departments (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(120) NOT NULL UNIQUE
+    );
+
+    CREATE TABLE IF NOT EXISTS wa_account_departments (
+      wa_account_id BIGINT UNSIGNED NOT NULL,
+      department_id BIGINT UNSIGNED NOT NULL,
+      PRIMARY KEY (wa_account_id, department_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS leads (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      wa_account_id BIGINT UNSIGNED NOT NULL,
+      phone VARCHAR(32) NOT NULL,
+      name VARCHAR(190),
+      owner_user_id BIGINT UNSIGNED,
+      status VARCHAR(32) DEFAULT 'open',
+      opened_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      closed_at DATETIME NULL,
+      outcome VARCHAR(64),
+      notes MEDIUMTEXT
+    );
+  `)
+
+  // --- ADD COLUMNs (por si vienes de un dump distinto) ---
+  await ensureColumn('messages',       'ADD COLUMN created_at DATETIME DEFAULT CURRENT_TIMESTAMP')
+  await ensureColumn('messages',       'ADD COLUMN sent_at DATETIME NULL')
+  await ensureColumn('messages',       "ADD COLUMN status VARCHAR(32) DEFAULT 'queued'")
+  await ensureColumn('messages',       'ADD COLUMN to_number VARCHAR(32)')
+
+  await ensureColumn('jobs',           'ADD COLUMN message_id VARCHAR(190)')
+  await ensureColumn('jobs',           'ADD COLUMN wa_status VARCHAR(32)')
+  await ensureColumn('jobs',           'ADD COLUMN delivered_at DATETIME NULL')
+  await ensureColumn('jobs',           'ADD COLUMN read_at DATETIME NULL')
+  await ensureColumn('jobs',           'ADD COLUMN wa_account_id BIGINT UNSIGNED')
+
+  await ensureColumn('chat_messages',  'ADD COLUMN media_kind VARCHAR(32)')
+  await ensureColumn('chat_messages',  'ADD COLUMN media_path VARCHAR(255)')
+  await ensureColumn('chat_messages',  'ADD COLUMN media_mime VARCHAR(127)')
+  await ensureColumn('chat_messages',  'ADD COLUMN media_size BIGINT UNSIGNED')
+  await ensureColumn('chat_messages',  'ADD COLUMN duration_ms INT')
+
+  await ensureColumn('wa_accounts',    'ADD COLUMN active TINYINT(1) DEFAULT 0')
+  await ensureColumn('chat_threads',   'ADD COLUMN lead_id BIGINT UNSIGNED')
+
+  // --- TRIGGERS (usar queryOneShot para evitar problemas con ;) ---
+  if (await triggerExists('trg_leads_status_norm_ins')) {
+    await db.query('DROP TRIGGER trg_leads_status_norm_ins')
+  }
+  await queryOneShot(`
+    CREATE TRIGGER trg_leads_status_norm_ins
+    BEFORE INSERT ON leads FOR EACH ROW
+    BEGIN
+      SET NEW.status = LOWER(TRIM(COALESCE(NEW.status, 'open')));
+      SET NEW.status = CASE NEW.status
+        WHEN 'ganado' THEN 'won'
+        WHEN 'win' THEN 'won'
+        WHEN 'perdido' THEN 'lost'
+        WHEN 'perdida' THEN 'lost'
+        WHEN 'cerrado' THEN 'closed'
+        WHEN 'cerrada' THEN 'closed'
+        WHEN 'proceso' THEN 'working'
+        WHEN 'en proceso' THEN 'working'
+        WHEN 'trabajando' THEN 'working'
+        WHEN 'abierto' THEN 'open'
+        ELSE NEW.status
+      END;
+    END
+  `)
+
+  if (await triggerExists('trg_leads_status_norm_upd')) {
+    await db.query('DROP TRIGGER trg_leads_status_norm_upd')
+  }
+  await queryOneShot(`
+    CREATE TRIGGER trg_leads_status_norm_upd
+    BEFORE UPDATE ON leads FOR EACH ROW
+    BEGIN
+      IF NEW.status IS NOT NULL AND NEW.status <> OLD.status THEN
+        SET NEW.status = LOWER(TRIM(NEW.status));
+        SET NEW.status = CASE NEW.status
+          WHEN 'ganado' THEN 'won'
+          WHEN 'win' THEN 'won'
+          WHEN 'perdido' THEN 'lost'
+          WHEN 'perdida' THEN 'lost'
+          WHEN 'cerrado' THEN 'closed'
+          WHEN 'cerrada' THEN 'closed'
+          WHEN 'proceso' THEN 'working'
+          WHEN 'en proceso' THEN 'working'
+          WHEN 'trabajando' THEN 'working'
+          WHEN 'abierto' THEN 'open'
+          ELSE NEW.status
+        END;
+      END IF;
+    END
+  `)
+
+  // --- ÍNDICES ---
+  await createIndexIfNotExists('jobs',          'idx_jobs_message_id',
+    'CREATE UNIQUE INDEX idx_jobs_message_id ON jobs(message_id)'
+  )
+  await createIndexIfNotExists('chat_threads',  'idx_chat_threads_account',
+    'CREATE INDEX idx_chat_threads_account ON chat_threads(wa_account_id)'
+  )
+  await createIndexIfNotExists('chat_messages', 'idx_chat_messages_thread',
+    'CREATE INDEX idx_chat_messages_thread ON chat_messages(thread_id)'
+  )
+  await createIndexIfNotExists('leads',         'idx_leads_account',
+    'CREATE INDEX idx_leads_account ON leads(wa_account_id)'
+  )
+  await createIndexIfNotExists('leads',         'idx_leads_phone',
+    'CREATE INDEX idx_leads_phone ON leads(phone)'
+  )
+  await createIndexIfNotExists('messages',      'idx_messages_created_at',
+    'CREATE INDEX idx_messages_created_at ON messages(created_at)'
+  )
+  await createIndexIfNotExists('jobs',          'idx_jobs_delivered_at',
+    'CREATE INDEX idx_jobs_delivered_at ON jobs(delivered_at)'
+  )
+  await createIndexIfNotExists('jobs',          'idx_jobs_read_at',
+    'CREATE INDEX idx_jobs_read_at ON jobs(read_at)'
+  )
+
+  // --- mail_settings fila única (id=1) ---
+  await db.query(`
+    INSERT IGNORE INTO mail_settings
+      (id, smtp_host, smtp_port, smtp_user, smtp_pass, from_email, secure)
+    VALUES (1, '', 587, '', '', '', 0)
+  `)
+}

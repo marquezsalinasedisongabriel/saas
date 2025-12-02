@@ -1,0 +1,337 @@
+-- SEDES (ubicaciones físicas)
+CREATE TABLE IF NOT EXISTS locations (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id         INTEGER,                -- opcional multi-negocio
+  code              TEXT UNIQUE,            -- ej: GYE-CENTRO
+  name              TEXT NOT NULL,          -- "Sede Centro"
+  address           TEXT,
+  timezone          TEXT DEFAULT 'America/Guayaquil',
+  geo_json          TEXT,                   -- opcional: polígono/coords
+  is_active         INTEGER NOT NULL DEFAULT 1,
+  created_at        DATETIME NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- RECURSOS genéricos (personas, salas, equipos)
+CREATE TABLE IF NOT EXISTS resources (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id         INTEGER,
+  location_id       INTEGER,                -- sede por defecto del recurso
+  resource_type     TEXT NOT NULL,          -- 'person' | 'room' | 'equipment'
+  name              TEXT NOT NULL,          -- alias visible si no hay user_id
+  user_id           INTEGER,                -- si resource_type='person' y mapea a users.id
+  capacity          INTEGER,                -- salas/equipos
+  meta_json         TEXT,                   -- libre (especialidad, tags, etc.)
+  is_active         INTEGER NOT NULL DEFAULT 1,
+  created_at        DATETIME NOT NULL DEFAULT (datetime('now','localtime')),
+  FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_resources_location ON resources(location_id);
+CREATE INDEX IF NOT EXISTS idx_resources_user ON resources(user_id);
+
+
+-- CATEGORÍAS DE SERVICIO (uñas, consulta médica, facturación, etc.)
+CREATE TABLE IF NOT EXISTS service_categories (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id         INTEGER,
+  code              TEXT,
+  name              TEXT NOT NULL,
+  UNIQUE(tenant_id, code)
+);
+
+-- SERVICIOS (duración y precio por defecto)
+CREATE TABLE IF NOT EXISTS services (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id         INTEGER,
+  category_id       INTEGER,
+  code              TEXT,
+  name              TEXT NOT NULL,
+  default_duration_min INTEGER NOT NULL DEFAULT 30,
+  base_price        REAL DEFAULT 0,
+  requires_approval INTEGER NOT NULL DEFAULT 0,
+  requires_room     INTEGER NOT NULL DEFAULT 0,
+  meta_json         TEXT,
+  is_active         INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(tenant_id, code),
+  FOREIGN KEY (category_id) REFERENCES service_categories(id) ON DELETE SET NULL
+);
+
+-- MOTIVOS (taxonomía simple para “atención al cliente”, “facturación”, etc.)
+CREATE TABLE IF NOT EXISTS appointment_reasons (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id         INTEGER,
+  code              TEXT,
+  name              TEXT NOT NULL,
+  UNIQUE(tenant_id, code)
+);
+
+-- HORARIO DE ATENCIÓN (por sede y/o recurso)
+-- Semanal: weekday 0=domingo ... 6=sábado
+CREATE TABLE IF NOT EXISTS schedule_rules (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id         INTEGER,
+  location_id       INTEGER,      -- opcional
+  resource_id       INTEGER,      -- opcional
+  weekday           INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6),
+  start_time        TEXT NOT NULL,  -- 'HH:MM'
+  end_time          TEXT NOT NULL,  -- 'HH:MM'
+  effective_from    DATE,
+  effective_to      DATE,
+  is_active         INTEGER NOT NULL DEFAULT 1,
+  FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE,
+  FOREIGN KEY (resource_id) REFERENCES resources(id) ON DELETE CASCADE
+);
+
+-- EXCEPCIONES / BLOQUEOS (feriados, vacaciones, mantenimiento, etc.)
+CREATE TABLE IF NOT EXISTS schedule_blackouts (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id         INTEGER,
+  location_id       INTEGER,
+  resource_id       INTEGER,
+  starts_at         DATETIME NOT NULL,
+  ends_at           DATETIME NOT NULL,
+  reason            TEXT,
+  FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE CASCADE,
+  FOREIGN KEY (resource_id) REFERENCES resources(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_blackouts_range ON schedule_blackouts(starts_at, ends_at);
+
+
+-- ESTADOS Y ORIGEN guardados como TEXT para legibilidad
+-- status: 'draft','pending_approval','confirmed','canceled','no_show','completed','rescheduled'
+-- source: 'phone','whatsapp','bot','web','in_person','other'
+
+CREATE TABLE IF NOT EXISTS appointments (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id           INTEGER,
+  code                TEXT UNIQUE,                 -- ej: CIT-20251106-AB12
+  status              TEXT NOT NULL DEFAULT 'draft',
+  source              TEXT NOT NULL DEFAULT 'other',
+  requires_approval   INTEGER NOT NULL DEFAULT 0,
+
+  -- CUÁNDO/DÓNDE
+  start_at            DATETIME NOT NULL,
+  end_at              DATETIME NOT NULL,
+  timezone            TEXT DEFAULT 'America/Guayaquil',
+  location_id         INTEGER,
+  address_override    TEXT,                        -- si es a domicilio/otra dirección
+
+  -- QUIÉN SOLICITA y PARA QUIÉN ES
+  requested_by_contact_id INTEGER,                 -- quien pidió (puede ser tercero)
+  subject_contact_id   INTEGER,                    -- quien recibe la atención (cliente/paciente)
+  created_by_user_id   INTEGER,                    -- usuario interno que registró (si aplica)
+
+  -- QUÉ SERVICIO/MOTIVO
+  service_id          INTEGER,
+  reason_id           INTEGER,
+  notes               TEXT,
+
+  -- FACTURACIÓN / PAGO
+  total_amount        REAL DEFAULT 0,
+  discount_amount     REAL DEFAULT 0,
+  discount_reason     TEXT,
+  payment_status      TEXT DEFAULT 'unpaid',       -- 'unpaid','partial','paid','refunded'
+  payment_method      TEXT,                        -- 'cash','card','transfer','link','other'
+  invoice_id          TEXT,                        -- referencia externa si facturas fuera
+  billing_info_json   TEXT,                        -- RUC/CI, dirección, email, etc.
+
+  -- APROBACIONES / ESTADO
+  approved_at         DATETIME,
+  approved_by_user_id INTEGER,
+  canceled_at         DATETIME,
+  canceled_by_user_id INTEGER,
+  cancel_reason       TEXT,
+  rescheduled_from_id INTEGER,                     -- encadenar re-agendamientos
+
+  -- ORIGEN (enlace a bot/WA/web)
+  channel_id          INTEGER,                     -- si manejas channels
+  bot_id              INTEGER,                     -- si proviene de bot específico
+  external_ref        TEXT,                        -- id de mensaje/conversación, etc.
+
+  meta_json           TEXT,                        -- extensiones
+
+  created_at          DATETIME NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at          DATETIME NOT NULL DEFAULT (datetime('now','localtime')),
+
+  FOREIGN KEY (location_id) REFERENCES locations(id) ON DELETE SET NULL,
+  FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE SET NULL,
+  FOREIGN KEY (reason_id) REFERENCES appointment_reasons(id) ON DELETE SET NULL,
+
+  -- Reutilizamos tus tablas existentes:
+  -- contacts(id) para requested_by_contact_id y subject_contact_id
+  -- users(id) para created_by_user_id / approved_by_user_id / canceled_by_user_id
+  -- bots(id), channels(id) si existen en tu CRM
+  FOREIGN KEY (requested_by_contact_id) REFERENCES contacts(id) ON DELETE SET NULL,
+  FOREIGN KEY (subject_contact_id)    REFERENCES contacts(id) ON DELETE SET NULL,
+  FOREIGN KEY (created_by_user_id)    REFERENCES users(id) ON DELETE SET NULL,
+  FOREIGN KEY (approved_by_user_id)   REFERENCES users(id) ON DELETE SET NULL,
+  FOREIGN KEY (canceled_by_user_id)   REFERENCES users(id) ON DELETE SET NULL,
+  FOREIGN KEY (bot_id)                REFERENCES bots(id) ON DELETE SET NULL,
+  FOREIGN KEY (channel_id)            REFERENCES channels(id) ON DELETE SET NULL,
+  FOREIGN KEY (rescheduled_from_id)   REFERENCES appointments(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_appts_tenant_start ON appointments(tenant_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_appts_subject ON appointments(subject_contact_id);
+CREATE INDEX IF NOT EXISTS idx_appts_status ON appointments(status);
+
+-- Varios recursos por cita (p. ej., médico + sala)
+CREATE TABLE IF NOT EXISTS appointment_resources (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  appointment_id  INTEGER NOT NULL,
+  resource_id     INTEGER NOT NULL,
+  role            TEXT,            -- 'owner','assistant','room','equipment'
+  created_at      DATETIME NOT NULL DEFAULT (datetime('now','localtime')),
+  UNIQUE(appointment_id, resource_id),
+  FOREIGN KEY (appointment_id) REFERENCES appointments(id) ON DELETE CASCADE,
+  FOREIGN KEY (resource_id)    REFERENCES resources(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_ar_resource ON appointment_resources(resource_id);
+
+CREATE TABLE IF NOT EXISTS appointment_payments (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  appointment_id  INTEGER NOT NULL,
+  amount          REAL NOT NULL,
+  method          TEXT NOT NULL,           -- 'cash','card','transfer','link','other'
+  reference       TEXT,                    -- voucher, txn id
+  currency        TEXT DEFAULT 'USD',
+  paid_at         DATETIME NOT NULL DEFAULT (datetime('now','localtime')),
+  captured_by_user_id INTEGER,
+  meta_json       TEXT,
+  FOREIGN KEY (appointment_id) REFERENCES appointments(id) ON DELETE CASCADE,
+  FOREIGN KEY (captured_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ap_payments_appt ON appointment_payments(appointment_id);
+
+
+CREATE TABLE IF NOT EXISTS appointment_audit (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  appointment_id  INTEGER NOT NULL,
+  actor_user_id   INTEGER,               -- quién ejecuta (interno)
+  actor_contact_id INTEGER,              -- o un cliente (si aplica)
+  action          TEXT NOT NULL,         -- 'create','update','approve','cancel','reschedule','checkin','complete'
+  changes_json    TEXT,                  -- diff de campos
+  created_at      DATETIME NOT NULL DEFAULT (datetime('now','localtime')),
+  FOREIGN KEY (appointment_id) REFERENCES appointments(id) ON DELETE CASCADE,
+  FOREIGN KEY (actor_user_id)   REFERENCES users(id) ON DELETE SET NULL,
+  FOREIGN KEY (actor_contact_id) REFERENCES contacts(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ap_audit_appt ON appointment_audit(appointment_id);
+
+
+
+
+
+-- Helper view: intervalos ocupados por recurso
+CREATE VIEW IF NOT EXISTS v_busy_intervals AS
+SELECT
+  ar.resource_id,
+  a.id AS appointment_id,
+  a.start_at,
+  a.end_at,
+  a.status
+FROM appointment_resources ar
+JOIN appointments a ON a.id = ar.appointment_id
+WHERE a.status IN ('pending_approval','confirmed');
+
+-- Trigger: impedir solapamiento al insertar/actualizar citas/recurso
+CREATE TRIGGER IF NOT EXISTS trg_no_overlap_insert
+BEFORE INSERT ON appointment_resources
+BEGIN
+  -- existe cruce de horario en estados ocupados?
+  SELECT
+    CASE
+      WHEN EXISTS (
+        SELECT 1
+        FROM appointments a_new
+        JOIN appointments a_old
+          ON a_old.id IN (
+            SELECT appointment_id FROM appointment_resources
+            WHERE resource_id = NEW.resource_id
+          )
+        WHERE a_new.id = NEW.appointment_id
+          AND a_old.status IN ('pending_approval','confirmed')
+          AND a_new.status IN ('pending_approval','confirmed')
+          AND a_new.start_at < a_old.end_at
+          AND a_new.end_at   > a_old.start_at
+      )
+      THEN RAISE(ABORT, 'Overlap detected for resource')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_no_overlap_update
+BEFORE UPDATE OF start_at, end_at, status ON appointments
+BEGIN
+  -- si cambia tiempo/estado verificar solapamientos de sus recursos
+  SELECT
+    CASE
+      WHEN EXISTS (
+        SELECT 1
+        FROM appointment_resources ar
+        JOIN appointments a_old
+          ON a_old.id IN (
+            SELECT appointment_id FROM appointment_resources
+            WHERE resource_id = ar.resource_id AND appointment_id <> NEW.id
+          )
+        WHERE ar.appointment_id = NEW.id
+          AND NEW.status IN ('pending_approval','confirmed')
+          AND a_old.status IN ('pending_approval','confirmed')
+          AND NEW.start_at < a_old.end_at
+          AND NEW.end_at   > a_old.start_at
+      )
+      THEN RAISE(ABORT, 'Overlap detected for resource')
+    END;
+END;
+
+Para usar 
+
+/*-- 1) Crear sede y recursos
+INSERT INTO locations(code, name, address) VALUES ('GYE-CEN','Sede Centro','Av. 9 de Octubre');
+
+INSERT INTO resources(location_id, resource_type, name, user_id, meta_json)
+VALUES
+  (1,'person','Dra. Pérez',  12, '{"role":"medico","specialty":"dermatología"}'),
+  (1,'room',  'Cubículo 1', NULL, '{"kind":"cabina"}');
+
+-- 2) Catálogo de servicios/motivos
+INSERT INTO service_categories(tenant_id, code, name) VALUES (NULL, 'MED', 'Medicina');
+INSERT INTO services(tenant_id, category_id, code, name, default_duration_min, base_price, requires_approval, requires_room)
+VALUES (NULL, 1, 'CONSULTA', 'Consulta general', 30, 25.00, 0, 1);
+
+INSERT INTO appointment_reasons(tenant_id, code, name) VALUES (NULL, 'ATC','Atención al cliente');
+
+-- 3) Crear cita (solicitada por WhatsApp por la madre para su hija)
+INSERT INTO appointments(
+  code, status, source, start_at, end_at, location_id, requested_by_contact_id,
+  subject_contact_id, service_id, reason_id, total_amount, discount_amount, discount_reason,
+  payment_status, payment_method, channel_id, bot_id, meta_json
+) VALUES (
+  'CIT-20251106-AB12','pending_approval','whatsapp','2025-11-08 10:00','2025-11-08 10:30',1,
+  301, 302, 1, 1, 25.00, 5.00, 'Descuento promo',
+  'partial','transfer', 1, 2, '{"intake":"primera_vez"}'
+);
+
+-- 4) Asignar recursos (médico + cubículo)
+INSERT INTO appointment_resources(appointment_id, resource_id, role)
+VALUES
+  (1, 1, 'owner'),      -- Dra. Pérez (resource_id=1)
+  (1, 2, 'room');       -- Cubículo 1  (resource_id=2)
+
+-- 5) Registrar anticipo
+INSERT INTO appointment_payments(appointment_id, amount, method, reference)
+VALUES (1, 10.00, 'transfer', 'TRX-98765');
+
+-- 6) Aprobar la cita
+UPDATE appointments
+SET status='confirmed', requires_approval=0, approved_at=(datetime('now','localtime')), approved_by_user_id=7
+WHERE id=1;
+
+-- 7) Cancelar con motivo (no show / cliente pide reprogramar)
+UPDATE appointments
+SET status='canceled', canceled_at=(datetime('now','localtime')), canceled_by_user_id=7, cancel_reason='Cliente no pudo asistir'
+WHERE id=1;
+*/

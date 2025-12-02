@@ -1,0 +1,401 @@
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* index.css extra */
+html { font-feature-settings: "cv02","cv03","cv04","cv11"; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: #2a2a2e; border-radius: 8px; }
+
+
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code {
+  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
+    monospace;
+}
+
+
+.wa-phone {
+  width: 300px;
+  height: 550px;
+  border: 12px solid #000;
+  border-radius: 36px;
+  padding: 12px;
+  background-color: #222;
+  position: relative;
+  box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+}
+
+.wa-phone::before {
+  content: '';
+  display: block;
+  width: 60px;
+  height: 6px;
+  background: #333;
+  border-radius: 3px;
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.wa-screen {
+  background-image: url('https://i.imgur.com/8ZLQ0yG.png'); /* fondo chat WhatsApp */
+  background-size: cover;
+  border-radius: 20px;
+  padding: 15px;
+  height: 100%;
+  overflow-y: auto;
+}
+
+.wa-message {
+  background: #dcf8c6;
+  padding: 10px 14px;
+  border-radius: 8px;
+  max-width: 80%;
+  font-size: 14px;
+  line-height: 1.4;
+  word-wrap: break-word;
+  font-family: Arial, sans-serif;
+  color: #000;
+}
+
+
+/* Evitar que grid hijos se desborden en tarjetas estrechas */
+.card, .section, .wa-pane { min-width: 0; }
+
+/* Forzar una sola columna cuando TemplateEditor reciba 'compact' */
+.wa-editor-grid.wa-compact { grid-template-columns: 1fr !important; }
+
+/* Si hay poco espacio, que la toolbar haga wrap sin romper */
+.wa-toolbar { flex-wrap: wrap; }
+
+/* Que el preview nunca se desborde horizontalmente */
+.wa-preview { word-break: break-word; overflow-x: hidden; }
+
+/* Evitar que el popover de emoji se salga a la izquierda en panel estrecho */
+.wa-emoji-pop { right: 0; left: auto; }
+
+/* En pantallas anchas (viewport ≥ 900px), dos columnas SOLO si no está en modo compact */
+@media (min-width: 900px){
+  .wa-editor-grid:not(.wa-compact) { grid-template-columns: 1fr 1fr; }
+}
+
+
+:root{
+  --bg:#0b1220; --card:#111827; --muted:#94a3b8; --text:#e5e7eb;
+  --brand:#22c55e; --brand-2:#10b981; --danger:#ef4444; --warn:#f59e0b;
+  --border:rgba(255,255,255,0.08); --shadow:0 10px 30px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body,#root{height:100%}
+body{margin:0;background:radial-gradient(1200px 800px at 80% -10%, #1f2937 0%, rgba(17,24,39,0) 40%), var(--bg);
+  color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial}
+a{color:inherit;text-decoration:none}
+.wrapper{min-height:100%;display:flex;flex-direction:column}
+.container{width:min(1200px,92vw);margin:0 auto}
+.header{position:sticky;top:0;z-index:10;backdrop-filter:blur(10px);
+  background:linear-gradient(180deg, rgba(17,24,39,.85), rgba(17,24,39,.55));border-bottom:1px solid var(--border)}
+.nav{display:flex;align-items:center;justify-content:space-between;padding:14px 0}
+.brand{display:flex;align-items:center;gap:12px;font-weight:800}
+.brand-badge{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;
+  background:linear-gradient(135deg,var(--brand),var(--brand-2));box-shadow:0 8px 18px rgba(16,185,129,.35);color:#0b1220}
+.menu{display:flex;gap:18px;font-weight:600;color:var(--muted)}
+.menu a.active{color:#fff}
+.main{flex:1;padding:28px 0}
+.footer{border-top:1px solid var(--border);color:var(--muted);padding:18px 0}
+.page-title{font-size:28px;font-weight:800;letter-spacing:.2px;margin:8px 0 16px}
+.card{background:linear-gradient(180deg, rgba(255,255,255,.02), rgba(255,255,255,.01));
+  border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow)}
+.section{padding:18px;margin-bottom:18px}
+.row{display:grid;gap:18px}
+@media (min-width:900px){.row-2{grid-template-columns:1.2fr .8fr}.row-3{grid-template-columns:repeat(3,1fr)}}
+.btn{border:0;border-radius:10px;padding:10px 16px;font-weight:700;cursor:pointer}
+.btn:disabled{opacity:.6;cursor:not-allowed}
+.btn-primary{background:linear-gradient(135deg,var(--brand),var(--brand-2));color:#08121a}
+.btn-warn{background:linear-gradient(135deg,#f59e0b,#f97316);color:#0b1220}
+.btn-danger{background:linear-gradient(135deg,#ef4444,#dc2626);color:#fff}
+.btn-muted{background:#263244;color:#d1d5db}
+.kpi{display:flex;gap:12px;align-items:center;padding:14px;border-radius:12px;border:1px solid var(--border);background:rgba(255,255,255,.02)}
+.kpi .dot{width:12px;height:12px;border-radius:50%}
+.input, textarea{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#0f172a;color:#e5e7eb;outline:none}
+label{font-size:13px;color:var(--muted);display:flex;flex-direction:column;gap:8px}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:14px}
+th,td{padding:10px 12px;border-bottom:1px solid var(--border)}
+thead th{color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-size:12px}
+
+/* Editor de plantilla */
+.wa-help{margin:10px 0 8px;font-size:12px;color:var(--muted);background:rgba(255,255,255,.03);
+  border:1px solid var(--border);padding:10px 12px;border-radius:10px}
+.wa-chipbar{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.wa-chip{background:#0f172a;color:#e5e7eb;border:1px solid var(--border);border-radius:999px;padding:6px 10px;cursor:pointer}
+.wa-toolbar{display:flex;gap:8px;align-items:center;margin:8px 0 12px}
+.wa-emoji-wrap{position:relative}
+.wa-backdrop{position:fixed;inset:0;background:transparent;z-index:9998}
+.wa-emoji-pop{position:absolute;z-index:9999;top:40px;left:0;box-shadow:var(--shadow);border-radius:12px;overflow:hidden}
+.wa-editor-grid{display:grid;gap:12px;grid-template-columns:1fr}
+@media (min-width:900px){.wa-editor-grid{grid-template-columns:1fr 1fr}}
+.wa-pane{display:flex;flex-direction:column;gap:8px}
+.wa-label{font-size:12px;color:var(--muted)}
+.wa-preview{min-height:150px;border:1px solid var(--border);background:#0f172a;border-radius:10px;padding:10px 12px;overflow:auto;line-height:1.5}
+.wa-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#0b2530;padding:2px 6px;border-radius:6px;border:1px solid #0a2a3a;display:inline-block}
+.wa-strike{text-decoration:line-through}
+.wa-var{background:#0b2530;color:#a5f3fc;border:1px dashed #155e75;padding:1px 6px;border-radius:6px}
+
+
+/* Contenedor principal: usa flexbox para layout con menú a la izquierda */
+.app-container {
+  display: flex;
+  height: 100vh; /* ocupar toda la altura viewport */
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+}
+
+/* Menú lateral izquierdo */
+.sidebar {
+  width: 250px;
+  background-color: var(--card);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 20px;
+  box-shadow: inset -5px 0 8px rgba(0,0,0,0.2);
+}
+
+/* Items del menú */
+.sidebar nav a {
+  display: block;
+  padding: 10px 15px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-weight: 600;
+  border-radius: 8px;
+  text-decoration: none;
+  transition: background-color 0.3s ease, color 0.3s ease;
+}
+
+.sidebar nav a:hover,
+.sidebar nav a.active {
+  background: var(--brand);
+  color: #0b1220;
+}
+
+/* Contenido principal (todo lo que no es sidebar ni header) */
+.main-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+/* Header en la parte superior */
+.header {
+  height: 60px;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  padding: 0 24px;
+  font-weight: 700;
+  font-size: 18px;
+  color: var(--text);
+  box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+
+/* Área principal debajo del header para contenido */
+.content-area {
+  flex: 1;
+  padding: 24px;
+  overflow-y: auto;
+}
+
+/* Responsive simple: en pantallas muy chicas, menú desaparece */
+@media (max-width: 600px) {
+  .app-container {
+    flex-direction: column;
+  }
+  .sidebar {
+    width: 100%;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    box-shadow: none;
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .sidebar nav a {
+    margin: 0 12px 0 0;
+    white-space: nowrap;
+  }
+}
+
+
+/* index.css */
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code {
+  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
+    monospace;
+}
+
+.wa-phone {
+  width: 300px;
+  height: 550px;
+  border: 12px solid #000;
+  border-radius: 36px;
+  padding: 12px;
+  background-color: #222;
+  position: relative;
+  box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+}
+
+.wa-phone::before {
+  content: '';
+  display: block;
+  width: 60px;
+  height: 6px;
+  background: #333;
+  border-radius: 3px;
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.wa-screen {
+  background-image: url('https://i.imgur.com/8ZLQ0yG.png'); /* fondo chat WhatsApp */
+  background-size: cover;
+  border-radius: 20px;
+  padding: 15px;
+  height: 100%;
+  overflow-y: auto;
+}
+
+.wa-message {
+  background: #dcf8c6;
+  padding: 10px 14px;
+  border-radius: 8px;
+  max-width: 80%;
+  font-size: 14px;
+  line-height: 1.4;
+  word-wrap: break-word;
+  font-family: Arial, sans-serif;
+  color: #000;
+}
+
+/* Más estilos globales... (puedes pegar todo lo demás que tienes) */
+
+/* ... */
+
+/* Badges genéricos */
+.badge {
+  display: inline-block;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 999px;
+  line-height: 1;
+  vertical-align: middle;
+  box-shadow: 0 1px 0 rgba(0,0,0,0.25) inset;
+  border: 1px solid rgba(255,255,255,0.04);
+  color: #111; /* texto por defecto oscuro sobre fondos claros */
+}
+
+/* Ajuste para tema oscuro: texto claro en badges oscuros */
+.dark .badge { color: #0b0b0b; } /* si usas clase .dark en body o root */
+
+/* Canal badges */
+.badge--channel {
+  background: rgba(255,255,255,0.03);
+  color: #e6eef8;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.03);
+}
+
+/* Específicos de canal (colores sutiles, para tema oscuro) */
+.badge--channel--email {
+  background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));
+  color: #ffe8a8;
+  border-color: rgba(255, 210, 80, 0.08);
+  box-shadow: none;
+}
+.badge--channel--whatsapp {
+  background: linear-gradient(180deg, rgba(10, 90, 30, 0.14), rgba(6, 60, 20, 0.06));
+  color: #dff6e0;
+  border-color: rgba(12,120,40,0.08);
+}
+.badge--channel--whatsapp-api {
+  background: linear-gradient(180deg, rgba(5, 70, 150, 0.12), rgba(4,40,100,0.04));
+  color: #dfeeff;
+  border-color: rgba(10,80,180,0.08);
+}
+
+/* Status badges */
+.badge--status {
+  padding: 6px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-block;
+  text-transform: lowercase;
+}
+
+/* Estados (colores sutiles para tema oscuro) */
+.badge--status-draft {
+  background: rgba(255,255,255,0.02);
+  color: #cfd8ff;
+  border: 1px solid rgba(255,255,255,0.03);
+}
+.badge--status-pending_approval {
+  background: linear-gradient(180deg, rgba(255,250,230,0.06), rgba(255,244,220,0.03));
+  color: #ffdd99;
+  border: 1px solid rgba(255,200,80,0.06);
+}
+.badge--status-approved {
+  background: linear-gradient(180deg, rgba(220,255,230,0.06), rgba(220,255,230,0.03));
+  color: #8bd18b;
+  border: 1px solid rgba(30,160,70,0.06);
+}
+.badge--status-rejected {
+  background: linear-gradient(180deg, rgba(255,230,230,0.06), rgba(255,220,220,0.03));
+  color: #ff9b9b;
+  border: 1px solid rgba(200,70,70,0.06);
+}
+
+/* Pequeña ayuda visual: iconos al inicio */
+.badge .icon {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  vertical-align: middle;
+  opacity: 0.95;
+}
+
+/* Si quieres que los botones se integren mejor con filas oscuras */
+.table-actions .btn { margin-left: 6px; }

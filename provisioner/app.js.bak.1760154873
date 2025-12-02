@@ -1,0 +1,183 @@
+import 'dotenv/config';
+import express from 'express';
+import mysql from 'mysql2/promise';
+import fs from 'fs/promises';
+import fssync from 'fs';
+import path from 'path';
+import crypto from 'node:crypto';
+import slugify from 'slugify';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execa = promisify(execFile);
+
+const {
+  PORT = 8080,
+  DB_HOST = '127.0.0.1',
+  DB_ROOT_PASS,
+  TENANTS_DIR = '/opt/saas/tenants',
+  COMPOSE_FILE = '/opt/saas/tenant-compose.yml',
+  PROVISION_TOKEN,
+  BASE_DOMAIN = 'platinumtics.com',
+  API_SUBDOMAIN = 'api'
+} = process.env;
+
+const app = express();
+app.use(express.json());
+
+// --- utils ---
+const okSlug = s =>
+  typeof s === 'string'
+  && /^[a-z0-9-]{3,30}$/.test(s)
+  && !['www','api','admin','mail','cdn','static','coolify','traefik'].includes(s);
+
+const envPathFor = slug => path.join(TENANTS_DIR, `${slug}.env`);
+const lockPathFor = slug => path.join(TENANTS_DIR, `${slug}.lock`);
+
+async function withLock(slug, fn) {
+  const lock = lockPathFor(slug);
+  const fd = fssync.openSync(lock, 'wx'); // falla si existe
+  try {
+    return await fn();
+  } finally {
+    try { fssync.closeSync(fd); } catch {}
+    try { await fs.unlink(lock); } catch {}
+  }
+}
+
+async function tenantExists(slug) {
+  try { await fs.access(envPathFor(slug)); return true; }
+  catch { return false; }
+}
+
+async function ensureDb(dbName, dbUser, dbPass) {
+  const conn = await mysql.createConnection({ host: DB_HOST, user: 'root', password: DB_ROOT_PASS });
+  await conn.query(`CREATE DATABASE IF NOT EXISTS \`${dbName}\`;`);
+  await conn.query(`CREATE USER IF NOT EXISTS '${dbUser}'@'%' IDENTIFIED BY ?;`, [dbPass]);
+  await conn.query(`GRANT ALL ON \`${dbName}\`.* TO '${dbUser}'@'%'; FLUSH PRIVILEGES;`);
+  await conn.end();
+}
+
+async function dockerUp(slug, envPath) {
+  await execa('docker', [
+    'compose', '--env-file', envPath, '-f', COMPOSE_FILE, '-p', slug, 'up', '-d', '--quiet-pull'
+  ]);
+}
+
+async function dockerDown(slug, volumes=false) {
+  const args = ['compose', '-p', slug, 'down'];
+  if (volumes) args.push('-v');
+  await execa('docker', args);
+}
+
+async function dockerPs(slug) {
+  const { stdout } = await execa('docker', [
+    'ps', '--filter', `name=${slug}`, '--format', '{{.Names}}|{{.Image}}|{{.Status}}'
+  ]);
+  return stdout.split('\n').filter(Boolean);
+}
+
+function bearerAuth(req, res, next) {
+  if (!PROVISION_TOKEN) return res.status(500).json({ error: 'Missing PROVISION_TOKEN' });
+  const auth = req.headers.authorization || '';
+  if (auth !== `Bearer ${PROVISION_TOKEN}`) return res.status(401).json({ error: 'unauthorized' });
+  next();
+}
+
+// --- endpoints ---
+// Crear/Desplegar tenant
+app.post('/tenants', bearerAuth, async (req, res) => {
+  try {
+    const raw = (req.body.subdomain || '').toString();
+    const wanted = slugify(raw, { lower: true, strict: true }).slice(0,30);
+    if (!okSlug(wanted)) throw new Error('Subdominio inválido. Use [a-z0-9-], 3-30 chars.');
+
+    const SLUG = wanted;
+    await withLock(SLUG, async () => {
+      if (await tenantExists(SLUG)) throw new Error('Subdominio ya existe.');
+
+      const DB_NAME = `tenant_${SLUG}`;
+      const DB_USER = SLUG;
+      const DB_PASS = crypto.randomBytes(12).toString('base64url');
+      const JWT_SECRET = crypto.randomBytes(32).toString('hex');
+
+      await ensureDb(DB_NAME, DB_USER, DB_PASS);
+
+      const envPath = envPathFor(SLUG);
+      const envContent = [
+        `SLUG=${SLUG}`,
+        `ENV_FILE=${envPath}`,
+        `DB_HOST=${DB_HOST}`,
+        `DB_USER=${DB_USER}`,
+        `DB_PASS=${DB_PASS}`,
+        `DB_NAME=${DB_NAME}`,
+        `JWT_SECRET=${JWT_SECRET}`,
+        `CORS_ORIGINS=https://${SLUG}.${BASE_DOMAIN},https://${SLUG}.${API_SUBDOMAIN}.${BASE_DOMAIN}`
+      ].join('\n') + '\n';
+      await fs.writeFile(envPath, envContent, { mode: 0o600 });
+
+      await dockerUp(SLUG, envPath);
+    });
+
+    return res.json({
+      ok: true,
+      slug: wanted,
+      web: `https://${wanted}.${BASE_DOMAIN}`,
+      api: `https://${wanted}.${API_SUBDOMAIN}.${BASE_DOMAIN}`
+    });
+  } catch (e) {
+    return res.status(400).json({ ok: false, error: e.message });
+  }
+});
+
+// Suspender (detener contenedores, conservar datos)
+app.post('/tenants/:slug/suspend', bearerAuth, async (req, res) => {
+  const slug = req.params.slug;
+  if (!okSlug(slug) || !(await tenantExists(slug))) return res.status(404).json({ error: 'no encontrado' });
+  await dockerDown(slug, false);
+  res.json({ ok: true });
+});
+
+// Reanudar
+app.post('/tenants/:slug/resume', bearerAuth, async (req, res) => {
+  const slug = req.params.slug;
+  if (!okSlug(slug) || !(await tenantExists(slug))) return res.status(404).json({ error: 'no encontrado' });
+  await dockerUp(slug, envPathFor(slug));
+  res.json({ ok: true });
+});
+
+// Eliminar definitivo (baja + drop DB + borrar env)
+app.delete('/tenants/:slug', bearerAuth, async (req, res) => {
+  const slug = req.params.slug;
+  if (!okSlug(slug) || !(await tenantExists(slug))) return res.status(404).json({ error: 'no encontrado' });
+
+  await dockerDown(slug, true);
+
+  // Drop DB y user
+  const DB_NAME = `tenant_${slug}`;
+  const conn = await mysql.createConnection({ host: DB_HOST, user: 'root', password: DB_ROOT_PASS });
+  await conn.query(`DROP DATABASE IF EXISTS \`${DB_NAME}\`;`);
+  await conn.query(`DROP USER IF EXISTS '${slug}'@'%'; FLUSH PRIVILEGES;`);
+  await conn.end();
+
+  try { await fs.unlink(envPathFor(slug)); } catch {}
+
+  res.json({ ok: true });
+});
+
+// Estado
+app.get('/tenants/:slug/status', bearerAuth, async (req, res) => {
+  const slug = req.params.slug;
+  if (!okSlug(slug) || !(await tenantExists(slug))) return res.status(404).json({ error: 'no encontrado' });
+  const ps = await dockerPs(slug);
+  res.json({ ok: true, processes: ps });
+});
+
+// Listar (simple)
+app.get('/tenants', bearerAuth, async (_req, res) => {
+  const files = await fs.readdir(TENANTS_DIR);
+  const list = files.filter(f => f.endsWith('.env')).map(f => f.replace('.env',''));
+  res.json({ ok: true, tenants: list });
+});
+
+app.listen(PORT, process.env.HOST || '0.0.0.0', () => console.log(`Provisioner listening on :${PORT}`));

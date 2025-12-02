@@ -1,0 +1,11 @@
+{
+  "name": "provisioner",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "mysql2": "^3.9.7",
+    "slugify": "^1.6.6"
+  }
+}

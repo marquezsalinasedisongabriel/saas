@@ -1,0 +1,27 @@
+[2025-11-17T14:02:50.941Z] [INFO] 1[DB] Running migrations...
+[2025-11-17T14:02:51.037Z] [INFO] 2[DB] Migrations OK
+[2025-11-17T14:02:51.038Z] [DEBUG] [object Object] "[SEED] Admin exists"
+[2025-11-17T14:02:51.833Z] [INFO] 1[DB] Running migrations...
+[2025-11-17T14:02:51.841Z] [INFO] 2[DB] Migrations OK
+[2025-11-17T14:02:51.841Z] [DEBUG] [object Object] "[SEED] Admin exists"
+[2025-11-17T14:02:52.279Z] [INFO] 1[DB] Running migrations...
+[2025-11-17T14:02:52.289Z] [INFO] 2[DB] Migrations OK
+[2025-11-17T14:02:52.289Z] [DEBUG] [object Object] "[SEED] Admin exists"
+[2025-11-17T14:02:53.149Z] [INFO] 1[DB] Running migrations...
+[2025-11-17T14:02:53.158Z] [INFO] 2[DB] Migrations OK
+[2025-11-17T14:02:53.158Z] [DEBUG] [object Object] "[SEED] Admin exists"
+[2025-11-17T14:02:58.963Z] [INFO] 📂 Carpeta de media email lista en: D:\saas\backend\public\media\email
+[2025-11-17T14:03:06.355Z] [INFO] 1[DB] Running migrations...
+[2025-11-17T14:03:06.364Z] [INFO] 2[DB] Migrations OK
+[2025-11-17T14:03:06.364Z] [DEBUG] [object Object] "[SEED] Admin exists"
+[2025-11-17T14:03:06.590Z] [INFO] 📂 Carpeta de media email lista en: D:\saas\backend\public\media\email
+[2025-11-17T14:03:10.378Z] [INFO] [object Object] "API listening"
+[2025-11-17T14:03:10.379Z] [INFO] [BOOT] No hay cuentas Baileys activas para iniciar
+[2025-11-17T14:03:10.730Z] [INFO] 1[DB] Running migrations...
+[2025-11-17T14:03:10.739Z] [INFO] 2[DB] Migrations OK
+[2025-11-17T14:03:10.739Z] [DEBUG] [object Object] "[SEED] Admin exists"
+[2025-11-17T14:03:10.967Z] [INFO] 📂 Carpeta de media email lista en: D:\saas\backend\public\media\email
+[2025-11-17T14:03:11.417Z] [INFO] 1[DB] Running migrations...
+[2025-11-17T14:03:11.424Z] [INFO] 2[DB] Migrations OK
+[2025-11-17T14:03:11.424Z] [DEBUG] [object Object] "[SEED] Admin exists"
+[2025-11-17T14:03:11.707Z] [INFO] 📂 Carpeta de media email lista en: D:\saas\backend\public\media\email
