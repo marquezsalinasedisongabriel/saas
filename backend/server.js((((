@@ -1,0 +1,1517 @@
+import express from 'express'
+import cors from 'cors'
+import P from 'pino'
+import { Boom } from '@hapi/boom'
+import qrcode from 'qrcode-terminal'
+import axios from 'axios'
+import 'dotenv/config'
+import nodemailer from 'nodemailer'
+
+import {
+  makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion
+} from '@whiskeysockets/baileys'
+import Database from 'better-sqlite3'
+import path from 'path'
+import { fileURLToPath } from 'url'
+import fs from 'fs'
+
+/* ---------------------------
+   Config básica y DB SQLite
+----------------------------*/
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+const dbPath = path.join(__dirname, 'whatsapp.db')
+const db = new Database(dbPath)
+db.pragma('journal_mode = WAL')
+
+const authDir = path.join(__dirname, 'auth_info_baileys')
+
+// Cloud API vars
+const {
+  META_TOKEN = '',
+  PHONE_NUMBER_ID = '',
+  API_VERSION = 'v20.0',
+  VERIFY_TOKEN = 'mi-token-dev'
+} = process.env
+const WURL = `https://graph.facebook.com/${API_VERSION}/${PHONE_NUMBER_ID}/messages`
+
+// Tablas (creación + migraciones idempotentes)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS mail_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email_to TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body_html TEXT,
+    body_text TEXT,
+    attachments_json TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_msg TEXT,
+    sent_at DATETIME,
+    created_at DATETIME DEFAULT (datetime('now','localtime'))
+  );
+
+  CREATE TABLE IF NOT EXISTS mail_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    smtp_host TEXT NOT NULL,
+    smtp_port INTEGER NOT NULL,
+    smtp_user TEXT NOT NULL,
+    smtp_pass TEXT NOT NULL,
+    from_email TEXT NOT NULL,
+    secure INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME DEFAULT (datetime('now','localtime'))
+  );
+
+  CREATE TABLE IF NOT EXISTS templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at DATETIME DEFAULT (datetime('now','localtime')),
+    updated_at DATETIME
+  );
+
+  CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone TEXT,
+    data_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', -- pending | sent | error
+    error_msg TEXT,
+    sent_at DATETIME
+  );
+
+  -- Usuarios
+  CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    email         TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'operativo', -- 'operativo' | 'admin'
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  -- Lotes (un envío masivo por carga/subida)
+  CREATE TABLE IF NOT EXISTS batches (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    name          TEXT,
+    template      TEXT NOT NULL,
+    source_file   TEXT,
+    total         INTEGER DEFAULT 0,
+    sent          INTEGER DEFAULT 0,
+    failed        INTEGER DEFAULT 0,
+    status        TEXT DEFAULT 'pending',        -- 'pending'|'sending'|'done'|'canceled'|'error'
+    per_delay_sec INTEGER DEFAULT 60,            -- retraso por mensaje
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(user_id) REFERENCES users(id)
+  );
+
+  -- Mensajes del lote
+  CREATE TABLE IF NOT EXISTS messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id      INTEGER NOT NULL,
+    user_id       INTEGER NOT NULL,
+    to_number     TEXT NOT NULL,
+    payload_json  TEXT,
+    body_rendered TEXT,
+    status        TEXT DEFAULT 'queued',         -- 'queued'|'sending'|'sent'|'failed'
+    error         TEXT,
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+    sent_at       DATETIME,
+    FOREIGN KEY(batch_id) REFERENCES batches(id),
+    FOREIGN KEY(user_id)  REFERENCES users(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS chat_threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone TEXT NOT NULL UNIQUE,
+    name TEXT,
+    last_message TEXT,
+    last_direction TEXT,           -- 'in' | 'out'
+    last_at DATETIME,
+    unread_count INTEGER DEFAULT 0,
+    assigned_to INTEGER,           -- user id
+    customer_type TEXT,            -- p.ej: 'nuevo'|'recurrente'|'vip'|'moroso'
+    budget TEXT,                   -- texto libre o monto
+    status TEXT,                   -- p.ej: 'lead'|'negociacion'|'cerrado'|'moroso'|'seguimiento'
+    notes TEXT,
+    created_by INTEGER,
+    updated_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id INTEGER NOT NULL,
+    user_id INTEGER,               -- NULL si es entrante
+    direction TEXT NOT NULL,       -- 'in' | 'out'
+    text TEXT,
+    wa_message_id TEXT,
+    wa_status TEXT,                -- 'sent'|'delivered'|'read'|'failed'
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(thread_id) REFERENCES chat_threads(id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON chat_messages(thread_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_messages_waid ON chat_messages(wa_message_id);
+
+
+-- 1) Cuentas/Canales de WhatsApp
+CREATE TABLE IF NOT EXISTS wa_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  label TEXT NOT NULL,                 -- "Ventas GYE", "Soporte UIO"
+  phone TEXT NOT NULL UNIQUE,          -- 5939XXXXXXX
+  provider TEXT NOT NULL DEFAULT 'baileys', -- 'baileys' | 'cloud'
+  config_json TEXT,                    -- { authDir, META_TOKEN, PHONE_NUMBER_ID, API_VERSION, ... }
+  status TEXT DEFAULT 'inactive',      -- 'active'|'inactive'|'error'
+  rate_limit_per_min INTEGER DEFAULT 20,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 2) Asignación de canales a usuarios (permiso granular)
+CREATE TABLE IF NOT EXISTS wa_account_users (
+  wa_account_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  role TEXT DEFAULT 'agent',           -- 'agent'|'owner'|'viewer'
+  PRIMARY KEY (wa_account_id, user_id)
+);
+
+-- 3) (Opcional) Departamentos ↔ canales (si quieres segmentar más)
+CREATE TABLE IF NOT EXISTS departments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS wa_account_departments (
+  wa_account_id INTEGER NOT NULL,
+  department_id INTEGER NOT NULL,
+  PRIMARY KEY (wa_account_id, department_id)
+);
+
+
+
+`)
+
+// ---- Migraciones seguras para columnas de jobs ----
+const jobCols = db.prepare(`PRAGMA table_info(jobs)`).all().map(c => c.name)
+const addCol = (name, ddl) => {
+  if (!jobCols.includes(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${ddl}`)
+}
+addCol('message_id', 'message_id TEXT')
+
+addCol('wa_status', 'wa_status TEXT')
+addCol('delivered_at', 'delivered_at DATETIME')
+addCol('read_at', 'read_at DATETIME')
+
+
+// --- Chatbot: columnas nuevas ---
+const thCols = db.prepare(`PRAGMA table_info(chat_threads)`).all().map(c => c.name);
+
+// ---- Migraciones seguras para columnas de canal ----
+const thCols2 = db.prepare(`PRAGMA table_info(chat_threads)`).all().map(c => c.name)
+if (!thCols2.includes('wa_account_id')) db.exec(`ALTER TABLE chat_threads ADD COLUMN wa_account_id INTEGER`)
+if (!thCols2.includes('origin_wa_account_id')) db.exec(`ALTER TABLE chat_threads ADD COLUMN origin_wa_account_id INTEGER`)
+
+const cmCols2 = db.prepare(`PRAGMA table_info(chat_messages)`).all().map(c => c.name)
+if (!cmCols2.includes('wa_account_id')) db.exec(`ALTER TABLE chat_messages ADD COLUMN wa_account_id INTEGER`)
+
+const btCols = db.prepare(`PRAGMA table_info(batches)`).all().map(c => c.name)
+if (!btCols.includes('wa_account_id')) db.exec(`ALTER TABLE batches ADD COLUMN wa_account_id INTEGER`)
+
+
+
+if (!thCols.includes('bot_enabled')) db.exec(`ALTER TABLE chat_threads ADD COLUMN bot_enabled INTEGER DEFAULT 0`);
+if (!thCols.includes('bot_mode')) db.exec(`ALTER TABLE chat_threads ADD COLUMN bot_mode    TEXT DEFAULT 'faq'`);
+
+const cmCols = db.prepare(`PRAGMA table_info(chat_messages)`).all().map(c => c.name);
+if (!cmCols.includes('from_bot')) db.exec(`ALTER TABLE chat_messages ADD COLUMN from_bot INTEGER DEFAULT 0`);
+
+
+// Índices
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_message_id ON jobs(message_id)`)
+
+// Fila única para mail_settings
+const existRow = db.prepare('SELECT COUNT(*) as c FROM mail_settings WHERE id=1').get()
+if (existRow.c === 0) {
+  db.prepare(`
+    INSERT INTO mail_settings (id, smtp_host, smtp_port, smtp_user, smtp_pass, from_email, secure)
+    VALUES (1, '', 587, '', '', '', 0)
+  `).run()
+}
+
+
+
+/* ---------------------------
+   Seed de canales (Cloud y Baileys)
+----------------------------*/
+// Canal Cloud (usamos PHONE_NUMBER_ID como "phone" único)
+try {
+  if (META_TOKEN && PHONE_NUMBER_ID) {
+    const found = db.prepare(`SELECT id FROM wa_accounts WHERE phone=? AND provider='cloud'`).get(String(PHONE_NUMBER_ID))
+    if (!found) {
+      const cfg = JSON.stringify({ META_TOKEN, PHONE_NUMBER_ID, API_VERSION })
+      db.prepare(`
+        INSERT INTO wa_accounts (label, phone, provider, config_json, status)
+        VALUES (?, ?, 'cloud', ?, 'active')
+      `).run('Canal Cloud Principal', String(PHONE_NUMBER_ID), cfg)
+      console.log('✅ Canal Cloud registrado en wa_accounts')
+    }
+  }
+} catch (e) { console.error('Seed wa_accounts (cloud) error:', e) }
+
+// Canal Baileys por defecto (para tu sockGlobal actual)
+try {
+  const baPhoneKey = 'baileys:default'  // identificador lógico
+  const foundB = db.prepare(`SELECT id FROM wa_accounts WHERE phone=? AND provider='baileys'`).get(baPhoneKey)
+  if (!foundB) {
+    const cfg = JSON.stringify({ authDir: authDir })  // reusamos tu authDir global
+    db.prepare(`
+      INSERT INTO wa_accounts (label, phone, provider, config_json, status)
+      VALUES (?, ?, 'baileys', ?, 'active')
+    `).run('Baileys Web Default', baPhoneKey, cfg)
+    console.log('✅ Canal Baileys registrado en wa_accounts')
+  }
+} catch (e) { console.error('Seed wa_accounts (baileys) error:', e) }
+
+
+/* ---------------------------
+   Estado WhatsApp Web
+----------------------------*/
+let sockGlobal = null
+let currentQR = null
+let isConnected = false
+let starting = false
+
+// envío en curso (Web)
+let sendingInProgress = false
+let sendingAbort = false
+
+let mailSendingInProgress = false
+let mailAbort = false
+
+// -- seed admin si no hay usuarios
+const countUsers = db.prepare('SELECT COUNT(1) as c FROM users').get().c;
+if (countUsers === 0) {
+  const { hashPassword } = await import('./auth.js');
+  const pwdHash = await hashPassword(process.env.ADMIN_PASSWORD || 'admin123');
+  db.prepare(`
+    INSERT INTO users (name, email, password_hash, role)
+    VALUES (@name, @email, @hash, @role)
+  `).run({
+    name: 'Administrador',
+    email: (process.env.ADMIN_EMAIL || 'admin@demo.com').toLowerCase(),
+    hash: pwdHash,
+    role: 'admin'
+  });
+  console.log('✅ Usuario admin creado:', process.env.ADMIN_EMAIL || 'admin@demo.com');
+}
+
+/* ---------------------------
+   Utilidades
+----------------------------*/
+function extractPhone(row) {
+  const candidates = ['telefono', 'celular', 'numero', 'phone', 'mobile', 'tel']
+  const keys = Object.keys(row).map(k => k.toLowerCase())
+  for (let i = 0; i < keys.length; i++) {
+    if (candidates.includes(keys[i])) {
+      const origKey = Object.keys(row)[i]
+      return String(row[origKey] || '').replace(/[^\d]/g, '')
+    }
+  }
+  return ''
+}
+
+function renderTemplate(template, row) {
+  let text = template || ''
+  for (const key of Object.keys(row)) {
+    const re = new RegExp(`{${key}}`, 'gi')
+    text = text.replace(re, row[key] ?? '')
+  }
+  return text
+}
+
+// Resolver canal (wa_account_id) dado un PHONE_NUMBER_ID del webhook Cloud
+function resolveWaAccountIdFromPhoneNumberId(phoneNumberId) {
+  if (!phoneNumberId) return null
+  const rows = db.prepare(`SELECT id, config_json FROM wa_accounts WHERE provider='cloud' AND status='active'`).all()
+  for (const r of rows) {
+    try {
+      const cfg = JSON.parse(r.config_json || '{}')
+      if (String(cfg.PHONE_NUMBER_ID) === String(phoneNumberId)) return r.id
+    } catch { }
+  }
+  return null
+}
+
+
+const sleep = ms => new Promise(res => setTimeout(res, ms))
+
+/* ---------------------------
+   Conexión WhatsApp Web (Baileys)
+----------------------------*/
+async function startWhatsApp(force = false) {
+  if (starting) return
+  if (isConnected && !force && sockGlobal) return
+  starting = true
+
+  if (!fs.existsSync(authDir)) fs.mkdirSync(authDir, { recursive: true })
+
+  const { state, saveCreds } = await useMultiFileAuthState(authDir)
+  const { version } = await fetchLatestBaileysVersion()
+
+  const sock = makeWASocket({
+    version,
+    logger: P({ level: 'silent' }),
+    auth: state,
+    printQRInTerminal: false,
+    browser: ['WhatsPlatinum', 'Chrome', '121.0.0'], // UA más “realista”
+    markOnlineOnConnect: true
+  })
+
+  sockGlobal = sock
+  currentQR = null
+  isConnected = false
+
+  sock.ev.on('creds.update', saveCreds)
+
+  // 🔔 Connection & QR
+  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      currentQR = qr;
+      console.log('\n\n🔑 Escanea este QR con WhatsApp en tu teléfono:\n');
+      qrcode.generate(qr, { small: true });
+      console.log('\nAbre WhatsApp > Dispositivos vinculados > Vincular dispositivo\n');
+    }
+
+    if (connection) console.log('[Connection]', connection);
+
+    if (connection === 'open') {
+      console.log('[OK] WhatsApp conectado ✅');
+      isConnected = true;
+      currentQR = null;
+    }
+
+    if (connection === 'close') {
+      isConnected = false;
+
+      // Detecta motivo de cierre
+      const statusCode =
+        lastDisconnect?.error instanceof Boom
+          ? lastDisconnect.error.output?.statusCode
+          : undefined;
+
+      const wasLoggedOut = statusCode === DisconnectReason.loggedOut;
+
+      console.log('[Desconectado]', statusCode, 'loggedOut?', wasLoggedOut);
+
+      // Si la sesión fue cerrada desde el teléfono, limpiamos credenciales
+      if (wasLoggedOut) {
+        try {
+          if (fs.existsSync(authDir)) {
+            fs.rmSync(authDir, { recursive: true, force: true });
+            console.log('🧹 Auth borrado por loggedOut. Generaremos un QR nuevo…');
+          }
+        } catch (e) {
+          console.error('Error borrando authDir:', e);
+        }
+      }
+
+      // Reintentamos siempre (si loggedOut, será con QR nuevo)
+      setTimeout(() => startWhatsApp(true), 1000);
+    }
+  });
+
+  // 📨 KPI según ack (jobs + chat_messages)
+  sock.ev.on('messages.update', (updates) => {
+    for (const u of updates) {
+      const id = u?.key?.id
+      const ack = u?.update?.status
+      if (!id || ack == null) continue
+
+      if (ack >= 2) {
+        db.prepare(`
+          UPDATE jobs 
+             SET wa_status='delivered', delivered_at = COALESCE(delivered_at, datetime('now','localtime'))
+           WHERE message_id = ?
+        `).run(id)
+      }
+      if (ack >= 3) {
+        db.prepare(`
+          UPDATE jobs 
+             SET wa_status='read', read_at = COALESCE(read_at, datetime('now','localtime'))
+           WHERE message_id = ?
+        `).run(id)
+      }
+
+      // chat_messages
+      if (ack >= 2) db.prepare(`UPDATE chat_messages SET wa_status='delivered' WHERE wa_message_id=?`).run(id)
+      if (ack >= 3) db.prepare(`UPDATE chat_messages SET wa_status='read' WHERE wa_message_id=?`).run(id)
+    }
+  })
+
+  // 📨 Entrantes (Baileys) → crea/actualiza hilo y guarda mensaje
+  // 📨 Entrantes y salientes vistos por Baileys (guardamos ambos)
+  sock.ev.on('messages.upsert', ({ messages = [] }) => {
+    try {
+      for (const m of messages) {
+        const jid = m?.key?.remoteJid;
+        if (!jid) continue;
+
+        const phone = phoneFromJid(jid);
+        const fromMe = !!m?.key?.fromMe;
+        const waMessageId = m?.key?.id || null;
+        const pushName = m?.pushName || null;
+
+        // texto (varias formas comunes)
+        let text = '';
+        if (m?.message?.conversation) text = m.message.conversation;
+        else if (m?.message?.extendedTextMessage?.text) text = m.message.extendedTextMessage.text;
+        else if (m?.message?.ephemeralMessage?.message?.conversation) text = m.message.ephemeralMessage.message.conversation;
+        else if (m?.message?.imageMessage?.caption) text = m.message.imageMessage.caption || '';
+        else if (m?.message?.videoMessage?.caption) text = m.message.videoMessage.caption || '';
+
+        if (fromMe) {
+          // Saliente enviado desde el propio WhatsApp
+          const th = getOrCreateThreadByPhone(phone, pushName);
+          appendOutboundMessage(th.id, null, phone, text, waMessageId); // user_id null (no vino desde API web)
+          db.prepare(`UPDATE chat_threads SET unread_count=0 WHERE id=?`).run(th.id);
+          console.log('[CHAT][OUT][WA]', phone, text);
+        } else {
+          // Entrante del cliente
+          appendInboundMessage(phone, text, waMessageId, pushName);
+
+
+          // >>> Etiquetar con canal Baileys por defecto
+          try {
+            const baAcc = db.prepare(`SELECT id FROM wa_accounts WHERE phone='baileys:default' AND provider='baileys'`).get()
+            if (baAcc) {
+              // último hilo creado o recuperado:
+              const th = db.prepare('SELECT id FROM chat_threads WHERE phone=?').get(phone)
+              if (th?.id) {
+                db.prepare(`
+        UPDATE chat_threads
+           SET wa_account_id = COALESCE(wa_account_id, ?),
+               origin_wa_account_id = COALESCE(origin_wa_account_id, ?),
+               updated_at = datetime('now','localtime')
+         WHERE id=?
+      `).run(baAcc.id, baAcc.id, th.id)
+              }
+              // si conocemos waMessageId, marca el mensaje
+              const waId = m?.key?.id || null
+              if (waId) db.prepare(`UPDATE chat_messages SET wa_account_id=? WHERE wa_message_id=?`).run(baAcc.id, waId)
+            }
+          } catch (e) { console.error('[BA][LABEL][ERR]', e) }
+
+          console.log('[CHAT][IN]', phone, text);
+
+          // 👉 Aquí disparamos el bot si está habilitado
+          maybeAutoReply(phone, text);
+        }
+      }
+    } catch (e) {
+      console.error('[CHAT][UPSERT][ERROR]', e);
+    }
+  });
+
+  starting = false
+}
+
+
+// arranca
+startWhatsApp().catch(console.error)
+
+/* ---------------------------
+   API Express
+----------------------------*/
+const app = express()
+app.use(cors())
+app.use(express.json({ limit: '20mb' }))
+
+/* ---------- Auth ---------- */
+import { signToken, verifyPassword, hashPassword, authMiddleware, requireAdmin } from './auth.js'
+
+// LOGIN
+app.post('/auth/login', async (req, res) => {
+  const { email, password } = req.body || {};
+  const row = db.prepare('SELECT id, name, email, password_hash, role FROM users WHERE email = ?').get(String(email || '').toLowerCase());
+  if (!row) return res.status(401).json({ error: 'Credenciales inválidas' });
+
+  try {
+    const ok = await verifyPassword(password || '', row.password_hash)
+    if (!ok) return res.status(401).json({ error: 'Credenciales inválidas' })
+    const token = signToken({ id: row.id, role: row.role })
+    return res.json({
+      token,
+      user: { id: row.id, name: row.name, email: row.email, role: row.role }
+    })
+  } catch {
+    return res.status(500).json({ error: 'Auth error' })
+  }
+})
+
+// QUIÉN SOY
+app.get('/auth/me', authMiddleware, (req, res) => {
+  const u = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(req.user.id);
+  res.json({ user: u });
+})
+
+/* ---------- Rutas públicas mínimas ---------- */
+// Puedes dejar estas públicas para facilitar el enlace del teléfono
+app.post('/connect', async (req, res) => {
+  try { await startWhatsApp(true); res.json({ ok: true }) }
+  catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo iniciar la conexión' }) }
+})
+app.get('/get-qr', (req, res) => res.json({ qr: currentQR || null }))
+app.get('/status', (req, res) => res.json({ connected: isConnected }))
+
+
+
+// Verificación (pública)
+// Eventos (pública)
+app.post('/webhook', (req, res) => {
+  try {
+    const entry = req.body?.entry?.[0]
+    const change = entry?.changes?.[0]
+    const data = change?.value
+
+    // 🔎 Mapea el canal (wa_account_id) usando el PHONE_NUMBER_ID que manda Cloud
+    const phoneNumberId = data?.metadata?.phone_number_id
+    const wa_account_id = resolveWaAccountIdFromPhoneNumberId(phoneNumberId)
+
+    // 📨 Mensajes entrantes
+    for (const m of (data?.messages || [])) {
+      const from = m.from               // "5939XXXXXXXX"
+      const body = m.text?.body || ''
+      const waId = m.id || null
+      const name = data?.contacts?.[0]?.profile?.name || null
+
+      // Guarda mensaje entrante (tu helper actual)
+      const threadId = appendInboundMessage(String(from), body, waId, name)
+
+      // Sticky + origen de canal (si lo tenemos resuelto)
+      if (wa_account_id && threadId) {
+        db.prepare(`
+          UPDATE chat_threads
+             SET wa_account_id = COALESCE(wa_account_id, ?),
+                 origin_wa_account_id = COALESCE(origin_wa_account_id, ?),
+                 updated_at = datetime('now','localtime')
+           WHERE id=?
+        `).run(wa_account_id, wa_account_id, threadId)
+
+        // marca el mensaje con el canal también
+        if (waId) {
+          db.prepare(`UPDATE chat_messages SET wa_account_id=? WHERE wa_message_id=?`).run(wa_account_id, waId)
+        }
+      }
+
+      console.log('[INBOUND][CLOUD]', from, body, wa_account_id ? `(canal #${wa_account_id})` : '')
+    }
+
+    // 📊 Estados de entrega/lectura
+    for (const s of (data?.statuses || [])) {
+      const id = s.id
+      const st = s.status // 'sent' | 'delivered' | 'read' | 'failed'
+      const ts = Number(s.timestamp || 0) * 1000
+      const when = isNaN(ts) ? "datetime('now','localtime')" : `datetime(${Math.floor(ts / 1000)}, 'unixepoch', 'localtime')`
+
+      if (!id) continue
+
+      if (st === 'sent') {
+        db.prepare(`UPDATE jobs SET wa_status='sent' WHERE message_id=?`).run(id)
+      } else if (st === 'delivered') {
+        db.prepare(`UPDATE jobs SET wa_status='delivered', delivered_at=${when} WHERE message_id=?`).run(id)
+      } else if (st === 'read') {
+        db.prepare(`UPDATE jobs SET wa_status='read', read_at=${when} WHERE message_id=?`).run(id)
+      } else if (st === 'failed') {
+        const errMsg = s.errors?.[0]?.title || 'Failed'
+        db.prepare(`UPDATE jobs SET status='error', error_msg=? WHERE message_id=?`).run(errMsg, id)
+      }
+
+      // etiqueta el mensaje con el canal cuando llega un status
+      if (wa_account_id && id) {
+        db.prepare(`UPDATE chat_messages SET wa_account_id=? WHERE wa_message_id=?`).run(wa_account_id, id)
+      }
+
+      console.log('[STATUS][CLOUD]', id, st, wa_account_id ? `(canal #${wa_account_id})` : '')
+    }
+
+    res.sendStatus(200)
+  } catch (e) {
+    console.error('[WEBHOOK][ERROR]', e)
+    res.sendStatus(200)
+  }
+})
+
+// Verificación (pública) para el webhook de Meta
+app.get('/webhook', (req, res) => {
+  const mode = req.query['hub.mode']
+  const token = req.query['hub.verify_token']
+  const challenge = req.query['hub.challenge']
+  if (mode === 'subscribe' && token === VERIFY_TOKEN) return res.status(200).send(challenge)
+  res.sendStatus(403)
+})
+
+/* ---------- Protegemos todo lo demás ---------- */
+app.use(authMiddleware)
+
+
+/* =======================
+   Endpoints de Chat
+   ======================= */
+
+// Lista hilos
+app.get('/chat/threads', (req, res) => {
+  const { q = '', assignedTo = '', status = '' } = req.query;
+
+  const where = [];
+  const params = [];
+
+  if (q) { where.push(`(phone LIKE ? OR COALESCE(name,'') LIKE ? OR COALESCE(last_message,'') LIKE ?)`); params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+  if (assignedTo === 'me') { where.push(`assigned_to = ?`); params.push(req.user.id); }
+  else if (assignedTo) { where.push(`assigned_to = ?`); params.push(Number(assignedTo)); }
+
+  if (status) { where.push(`status = ?`); params.push(status); }
+
+  const sql = `
+    SELECT id, phone, name, last_message, last_direction, last_at, unread_count,
+           assigned_to, customer_type, budget, status, updated_at, created_at
+    FROM chat_threads
+    ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+    ORDER BY COALESCE(last_at, created_at) DESC
+    LIMIT 200
+  `;
+  const rows = db.prepare(sql).all(...params);
+  res.json({ ok: true, rows });
+});
+
+// Mensajes de un hilo
+app.get('/chat/threads/:id/messages', (req, res) => {
+  const id = Number(req.params.id);
+  const msgs = db.prepare(`
+    SELECT m.id, m.user_id, m.direction, m.text, m.wa_message_id, m.wa_status, m.created_at,
+           u.name as user_name
+    FROM chat_messages m
+    LEFT JOIN users u ON u.id = m.user_id
+    WHERE m.thread_id = ?
+    ORDER BY m.id ASC
+    LIMIT 500
+  `).all(id);
+  res.json({ ok: true, messages: msgs });
+});
+
+// Enviar mensaje a un hilo
+// Enviar mensaje a un hilo (elige Cloud o Baileys según el canal del hilo)
+app.post('/chat/threads/:id/send', async (req, res) => {
+  const id = Number(req.params.id);
+  const { text } = req.body || {};
+  if (!text) return res.status(400).json({ error: 'Falta texto' });
+
+  const th = db.prepare('SELECT * FROM chat_threads WHERE id=?').get(id);
+  if (!th) return res.status(404).json({ error: 'Hilo no existe' });
+
+  // Canal del hilo (pegajosidad)
+  const waAccountId = th.wa_account_id || th.origin_wa_account_id || null;
+
+  let provider = 'baileys';
+  let cfg = {};
+  if (waAccountId) {
+    const acc = db.prepare(`SELECT provider, config_json FROM wa_accounts WHERE id=?`).get(waAccountId);
+    if (acc) {
+      provider = acc.provider;
+      try { cfg = JSON.parse(acc.config_json || '{}') } catch { }
+    }
+  }
+
+  try {
+    let waMessageId = null;
+
+    if (provider === 'cloud') {
+      const { META_TOKEN, PHONE_NUMBER_ID, API_VERSION: APIV = 'v20.0' } = cfg;
+      if (!META_TOKEN || !PHONE_NUMBER_ID) {
+        return res.status(500).json({ error: 'Canal Cloud sin configuración' });
+      }
+      const url = `https://graph.facebook.com/${APIV}/${PHONE_NUMBER_ID}/messages`;
+      await axios.post(url, {
+        messaging_product: 'whatsapp',
+        to: toWaId(th.phone),   // <- aquí
+        type: 'text',
+        text: { body: text }
+      }, { headers: { Authorization: `Bearer ${META_TOKEN}` } });
+      // El ID de Cloud suele venir luego en statuses; dejamos waMessageId en null
+    } else {
+      // Baileys (WhatsApp Web)
+      if (!isConnected || !sockGlobal) {
+        return res.status(500).json({ error: 'WhatsApp Web (Baileys) no está conectado' });
+      }
+      const jid = `${th.phone}@s.whatsapp.net`;
+      const r = await sockGlobal.sendMessage(jid, { text });
+      waMessageId = r?.key?.id || null;
+    }
+
+    // Guarda mensaje con canal
+    db.prepare(`
+      INSERT INTO chat_messages (thread_id, user_id, direction, text, wa_message_id, wa_status, wa_account_id)
+      VALUES (?, ?, 'out', ?, ?, 'sent', ?)
+    `).run(id, req.user.id, text, waMessageId, waAccountId);
+
+    // Actualiza resumen del hilo
+    db.prepare(`
+      UPDATE chat_threads
+         SET last_message=?, last_direction='out', last_at=datetime('now','localtime')
+       WHERE id=?
+    `).run(text, id);
+
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('[CHAT][SEND][ERROR]', e);
+    res.status(500).json({ error: e?.response?.data || e?.message || 'No se pudo enviar' });
+  }
+});
+
+// Cambiar canal del hilo (switch manual)
+app.patch('/chat/threads/:id/channel', (req, res) => {
+  const id = Number(req.params.id)
+  const { wa_account_id, reason } = req.body || {}
+  if (!wa_account_id) return res.status(400).json({ error: 'Falta wa_account_id' })
+
+  const th = db.prepare('SELECT * FROM chat_threads WHERE id=?').get(id)
+  if (!th) return res.status(404).json({ error: 'Hilo no existe' })
+
+  db.prepare(`
+    UPDATE chat_threads 
+       SET wa_account_id=?,
+           updated_at=datetime('now','localtime')
+     WHERE id=?
+  `).run(Number(wa_account_id), id)
+
+  // Nota de sistema (auditoría)
+  db.prepare(`
+    INSERT INTO chat_messages (thread_id, user_id, direction, text, wa_status, wa_account_id)
+    VALUES (?, ?, 'out', ?, 'sent', ?)
+  `).run(id, req.user.id, `🛈 Canal cambiado a #${wa_account_id}${reason ? ` · Motivo: ${reason}` : ''}`, Number(wa_account_id))
+
+  const out = db.prepare('SELECT * FROM chat_threads WHERE id=?').get(id)
+  res.json({ ok: true, thread: out })
+})
+
+
+// Actualizar metadata del hilo (panel derecho)
+app.patch('/chat/threads/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const { name, customer_type, budget, status, notes, assigned_to } = req.body || {};
+
+  db.prepare(`
+    UPDATE chat_threads SET
+      name = COALESCE(?, name),
+      customer_type = COALESCE(?, customer_type),
+      budget = COALESCE(?, budget),
+      status = COALESCE(?, status),
+      notes = COALESCE(?, notes),
+      assigned_to = COALESCE(?, assigned_to),
+      updated_at = datetime('now','localtime')
+    WHERE id = ?
+  `).run(
+    name ?? null,
+    customer_type ?? null,
+    budget ?? null,
+    status ?? null,
+    notes ?? null,
+    (assigned_to !== undefined ? Number(assigned_to) : null),
+    id
+  );
+
+  const th = db.prepare('SELECT * FROM chat_threads WHERE id=?').get(id);
+  res.json({ ok: true, thread: th });
+});
+
+// Marcar leído
+app.post('/chat/threads/:id/read', (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare(`UPDATE chat_threads SET unread_count=0, updated_at=datetime('now','localtime') WHERE id=?`).run(id);
+  res.json({ ok: true });
+});
+
+// Activar/desactivar bot por hilo
+app.post('/chat/threads/:id/bot', (req, res) => {
+  const id = Number(req.params.id);
+  const { enabled, mode } = req.body || {};
+  db.prepare(`
+    UPDATE chat_threads 
+       SET bot_enabled = ?, 
+           bot_mode = COALESCE(?, bot_mode),
+           updated_at = datetime('now','localtime')
+     WHERE id = ?
+  `).run(enabled ? 1 : 0, mode ?? null, id);
+
+  const th = db.prepare('SELECT id, phone, bot_enabled, bot_mode FROM chat_threads WHERE id=?').get(id);
+  res.json({ ok: true, thread: th });
+});
+/* ---------- Gestión de usuarios (solo admin) ---------- */
+
+// LISTAR
+app.get('/users', requireAdmin, (req, res) => {
+  const rows = db.prepare('SELECT id, name, email, role, created_at FROM users ORDER BY id DESC').all()
+  res.json(rows)
+})
+
+// CREAR
+app.post('/users', requireAdmin, async (req, res) => {
+  const { name, email, password, role } = req.body || {}
+  if (!name || !email || !password || !role) return res.status(400).json({ error: 'Datos incompletos' })
+  const exists = db.prepare('SELECT 1 FROM users WHERE email = ?').get(String(email).toLowerCase())
+  if (exists) return res.status(409).json({ error: 'Email ya existe' })
+  const password_hash = await hashPassword(password)
+  const info = db.prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?,?,?,?)')
+    .run(name, String(email).toLowerCase(), password_hash, role)
+  const user = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(info.lastInsertRowid)
+  res.status(201).json(user)
+})
+
+// ACTUALIZAR
+app.put('/users/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id)
+  const { name, email, role, password } = req.body || {}
+  const current = db.prepare('SELECT * FROM users WHERE id = ?').get(id)
+  if (!current) return res.status(404).json({ error: 'No existe' })
+
+  const updates = {
+    name: name ?? current.name,
+    email: email ? String(email).toLowerCase() : current.email,
+    role: role ?? current.role,
+    password_hash: current.password_hash
+  }
+  if (password) updates.password_hash = await hashPassword(password)
+
+  db.prepare('UPDATE users SET name=@name, email=@email, role=@role, password_hash=@password_hash WHERE id=@id')
+    .run({ ...updates, id })
+
+  const out = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(id)
+  res.json(out)
+})
+
+// ELIMINAR
+app.delete('/users/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id)
+  db.prepare('DELETE FROM users WHERE id = ?').run(id)
+  res.json({ ok: true })
+})
+
+/* ---------- Rutas comunes / Web (protegidas) ---------- */
+
+// Plantillas
+app.get('/templates', (req, res) => {
+  const rows = db.prepare('SELECT id, name, content, created_at, updated_at FROM templates ORDER BY id DESC').all()
+  res.json({ templates: rows })
+})
+app.post('/templates', (req, res) => {
+  const { name, content } = req.body
+  if (!name || !content) return res.status(400).json({ error: 'name y content son requeridos' })
+  const stmt = db.prepare('INSERT INTO templates (name, content) VALUES (?, ?)')
+  const info = stmt.run(name, content)
+  res.json({ ok: true, id: info.lastInsertRowid })
+})
+app.put('/templates/:id', (req, res) => {
+  const { id } = req.params
+  const { name, content } = req.body
+  db.prepare(`
+    UPDATE templates
+       SET name = COALESCE(?, name),
+           content = COALESCE(?, content),
+           updated_at = datetime('now','localtime')
+     WHERE id = ?
+  `).run(name ?? null, content ?? null, id)
+  res.json({ ok: true })
+})
+app.delete('/templates/:id', (req, res) => {
+  const { id } = req.params
+  db.prepare('DELETE FROM templates WHERE id = ?').run(id)
+  res.json({ ok: true })
+})
+
+// Importar filas (desde Excel parseado en el front)
+app.post('/import-rows', (req, res) => {
+  const t0 = Date.now()
+  try {
+    const { columns, rows } = req.body
+    if (!Array.isArray(columns) || !Array.isArray(rows)) {
+      return res.status(400).json({ error: 'Formato inválido. Se esperan arrays: columns y rows.' })
+    }
+    if (!rows.length) return res.status(400).json({ error: 'No hay filas para importar.' })
+
+    const normCols = columns.map(c => String(c ?? '').trim())
+    if (normCols.some(c => c.length === 0)) {
+      return res.status(400).json({ error: 'Hay encabezados vacíos en el Excel. Renómbralos.' })
+    }
+
+    const insert = db.prepare("INSERT INTO jobs (phone, data_json, status) VALUES (@phone, @data_json, 'pending')")
+
+    let imported = 0, skippedNoObject = 0, skippedSerialize = 0, skippedNoPhone = 0
+    const errors = []
+
+    const tx = db.transaction((items) => {
+      for (let idx = 0; idx < items.length; idx++) {
+        const row = items[idx]
+        if (row == null || typeof row !== 'object' || Array.isArray(row)) {
+          skippedNoObject++; errors.push(`Fila ${idx + 2}: no es objeto.`); continue
+        }
+        const normalized = {}
+        for (const c of normCols) normalized[c] = row[c] ?? row[c?.toLowerCase?.()] ?? ''
+        const phone = extractPhone(normalized)
+        if (!phone) { skippedNoPhone++; errors.push(`Fila ${idx + 2}: sin teléfono válido.`); continue }
+        let data_json = ''
+        try { data_json = JSON.stringify(normalized) } catch (e) { skippedSerialize++; errors.push(`Fila ${idx + 2}: JSON inválido (${e.message}).`); continue }
+        insert.run({ phone, data_json }); imported++
+      }
+    })
+
+    try { tx(rows) } catch (e) {
+      console.error('[IMPORT][TX][ERROR]:', e)
+      return res.status(500).json({ error: `Error en transacción: ${e.message}` })
+    }
+
+    const ms = Date.now() - t0
+    console.log(`[IMPORT] ok=${imported} noobj=${skippedNoObject} nophone=${skippedNoPhone} json=${skippedSerialize} t=${ms}ms`)
+    res.json({ ok: true, imported, skippedNoObject, skippedNoPhone, skippedSerialize, timeMs: ms, errors: errors.slice(0, 5) })
+  } catch (e) {
+    console.error('[IMPORT][ERROR]:', e)
+    res.status(500).json({ error: e?.message || 'Error guardando datos' })
+  }
+})
+
+// Reset sesión (Web)
+app.post('/session/reset', async (req, res) => {
+  try {
+    if (sockGlobal) {
+      try { await sockGlobal.logout() } catch { }
+    }
+    if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true })
+    isConnected = false; sockGlobal = null; currentQR = null
+    await startWhatsApp(true)
+    res.json({ ok: true, message: 'Sesión reiniciada. Escanea el nuevo QR con otro celular.' })
+  } catch (e) {
+    console.error('[SESSION RESET][ERROR]', e)
+    res.status(500).json({ error: e?.message || 'No se pudo resetear la sesión' })
+  }
+})
+
+// Limpiar tabla
+app.post('/clear-rows', (req, res) => {
+  db.prepare('DELETE FROM jobs').run()
+  res.json({ ok: true })
+})
+
+// Listar filas
+app.get('/rows', (req, res) => {
+  const rows = db.prepare('SELECT id, phone, data_json, status, error_msg, sent_at FROM jobs ORDER BY id ASC').all()
+  const parsed = rows.map(r => ({
+    id: r.id, phone: r.phone, status: r.status, error_msg: r.error_msg, sent_at: r.sent_at,
+    data: JSON.parse(r.data_json)
+  }))
+  res.json({ rows: parsed })
+})
+
+// Progreso
+app.get('/send/progress', (req, res) => {
+  const total = db.prepare('SELECT COUNT(*) as c FROM jobs').get().c
+  const sent = db.prepare(`SELECT COUNT(*) as c FROM jobs WHERE status='sent'`).get().c
+  const pending = db.prepare(`SELECT COUNT(*) as c FROM jobs WHERE status='pending'`).get().c
+  const error = db.prepare(`SELECT COUNT(*) as c FROM jobs WHERE status='error'`).get().c
+  res.json({ total, sent, pending, error, inProgress: sendingInProgress })
+})
+
+// Envío por WhatsApp Web (Baileys) con delays/lotes
+app.post('/send/start', async (req, res) => {
+  const { template, perMessageDelayMs, batchSize, batchPauseMs } = req.body
+
+  if (!template || typeof template !== 'string') {
+    return res.status(400).json({ error: 'Falta template (string).' })
+  }
+  if (!isConnected || !sockGlobal) {
+    return res.status(500).json({ error: 'WhatsApp no está conectado' })
+  }
+  if (sendingInProgress) {
+    return res.status(400).json({ error: 'Ya hay un envío en curso.' })
+  }
+
+  const perMsgDelay = Math.max(0, Math.min(Number(perMessageDelayMs ?? 0), 5 * 60 * 1000))
+  const lotSize = Math.max(1, Math.min(Number(batchSize ?? 20), 500))
+  const lotPause = Math.max(0, Math.min(Number(batchPauseMs ?? 0), 60 * 60 * 1000))
+
+  // (opcional) registra un batch asociado al usuario para auditoría
+  const batchInfo = db.prepare(`
+    INSERT INTO batches (user_id, name, template, total, status, per_delay_sec)
+    VALUES (?, ?, ?, (SELECT COUNT(*) FROM jobs WHERE status='pending'), 'sending', ?)
+  `).run(req.user.id, `Lote ${new Date().toLocaleString()}`, template, Math.round(perMsgDelay / 1000))
+  const batchId = batchInfo.lastInsertRowid
+
+  sendingInProgress = true
+  sendingAbort = false
+
+  res.json({ ok: true, started: true, perMsgDelay, lotSize, lotPause, batchId })
+
+  try {
+    const getNext = db.prepare("SELECT id, phone, data_json FROM jobs WHERE status='pending' ORDER BY id ASC LIMIT 1")
+    const markSent = db.prepare("UPDATE jobs SET status='sent',  error_msg=NULL, sent_at=datetime('now','localtime') WHERE id=?")
+    const markErr = db.prepare("UPDATE jobs SET status='error', error_msg=?,   sent_at=NULL                             WHERE id=?")
+
+    let processedInBatch = 0
+    let sentCount = 0
+    let failCount = 0
+
+    while (!sendingAbort) {
+      const row = getNext.get()
+      if (!row) break
+
+      const data = JSON.parse(row.data_json)
+      const phone = row.phone
+      const jid = phone ? `${phone}@s.whatsapp.net` : null
+      const messageText = renderTemplate(template, data)
+
+      try {
+        if (!jid) throw new Error('Número de teléfono vacío o inválido')
+
+        const r = await sockGlobal.sendMessage(jid, { text: messageText })
+        const msgId = r?.key?.id || null
+
+        db.prepare(`
+          UPDATE jobs 
+             SET status='sent',
+                 wa_status='sent',
+                 message_id = COALESCE(?, message_id),
+                 error_msg=NULL,
+                 sent_at=datetime('now','localtime')
+           WHERE id=?
+        `).run(msgId, row.id)
+
+        // registra en messages (opcional, si quieres granular)
+        db.prepare(`
+          INSERT INTO messages (batch_id, user_id, to_number, payload_json, body_rendered, status, sent_at)
+          VALUES (?,?,?,?,?,'sent', datetime('now','localtime'))
+        `).run(batchId, req.user.id, phone, JSON.stringify(data), messageText)
+
+        sentCount++
+        console.log(`✅ Enviado a ${phone} (job #${row.id}) id=${msgId}`)
+      } catch (err) {
+        const msg = err?.message || String(err)
+        db.prepare(`UPDATE jobs SET status='error', error_msg=? WHERE id=?`).run(msg, row.id)
+        db.prepare(`
+          INSERT INTO messages (batch_id, user_id, to_number, payload_json, body_rendered, status, error, created_at)
+          VALUES (?,?,?,?,?,'failed', ?, datetime('now','localtime'))
+        `).run(batchId, req.user.id, phone, JSON.stringify(data), messageText, msg)
+        failCount++
+        console.error(`❌ Error enviar a ${phone} (job #${row.id}):`, msg)
+      }
+
+      processedInBatch += 1
+
+      if (perMsgDelay > 0 && !sendingAbort) await sleep(perMsgDelay)
+      if (processedInBatch >= lotSize && !sendingAbort) {
+        processedInBatch = 0
+        if (lotPause > 0) {
+          console.log(`⏸️ Pausa de lote por ${Math.round(lotPause / 1000)}s`)
+          await sleep(lotPause)
+        }
+      }
+    }
+
+    // Cierra batch
+    db.prepare(`
+      UPDATE batches
+         SET status='done', sent=?, failed=?
+       WHERE id=?
+    `).run(sentCount, failCount, batchId)
+
+  } catch (err) {
+    console.error('Error en envío masivo:', err)
+    db.prepare(`UPDATE batches SET status='error' WHERE id=?`).run(batchId)
+  } finally {
+    sendingInProgress = false
+  }
+})
+
+app.post('/send/stop', (req, res) => {
+  sendingAbort = true
+  res.json({ ok: true })
+})
+
+/* ---------- Rutas Cloud API (oficial) ---------- */
+
+// Normalizador de número
+const toWaId = (n) => String(n || '').replace(/[^\d]/g, '')
+
+// Enviar texto (solo si ventana de 24h está abierta)
+app.post('/wa/send-text', async (req, res) => {
+  const { to, text } = req.body
+  if (!to || !text) return res.status(400).json({ error: 'to y text requeridos' })
+  if (!META_TOKEN || !PHONE_NUMBER_ID) {
+    return res.status(500).json({ error: 'Cloud API no configurada (META_TOKEN/PHONE_NUMBER_ID).' })
+  }
+  try {
+    const payload = { messaging_product: 'whatsapp', to: toWaId(to), type: 'text', text: { body: text } }
+    const r = await axios.post(WURL, payload, { headers: { Authorization: `Bearer ${META_TOKEN}` } })
+    res.json({ ok: true, id: r.data.messages?.[0]?.id })
+  } catch (e) {
+    res.status(500).json({ error: e.response?.data || e.message })
+  }
+})
+
+// Enviar plantilla aprobada (válido en cualquier momento)
+app.post('/wa/send-template', async (req, res) => {
+  const { to, templateName, lang = 'es', components = [] } = req.body
+  if (!to || !templateName) return res.status(400).json({ error: 'to y templateName requeridos' })
+  if (!META_TOKEN || !PHONE_NUMBER_ID) {
+    return res.status(500).json({ error: 'Cloud API no configurada (META_TOKEN/PHONE_NUMBER_ID).' })
+  }
+  try {
+    const payload = {
+      messaging_product: 'whatsapp',
+      to: toWaId(to),
+      type: 'template',
+      template: { name: templateName, language: { code: lang }, components }
+    }
+    const r = await axios.post(WURL, payload, { headers: { Authorization: `Bearer ${META_TOKEN}` } })
+    res.json({ ok: true, id: r.data.messages?.[0]?.id })
+  } catch (e) {
+    res.status(500).json({ error: e.response?.data || e.message })
+  }
+})
+
+/* ---------- Webhook Cloud API ---------- */
+
+
+
+/* ---------- Analytics ---------- */
+app.get('/analytics/summary', (req, res) => {
+  const row = db.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END)             AS sent,
+      SUM(CASE WHEN wa_status='delivered' THEN 1 ELSE 0 END)      AS delivered,
+      SUM(CASE WHEN wa_status='read' THEN 1 ELSE 0 END)           AS read,
+      SUM(CASE WHEN status='error' THEN 1 ELSE 0 END)             AS errors
+    FROM jobs
+  `).get()
+
+  const delivery_rate = row.total ? (row.delivered / row.total) : 0
+  const read_rate = row.total ? (row.read / row.total) : 0
+
+  res.json({
+    ok: true,
+    ...row,
+    delivery_rate,
+    read_rate
+  })
+})
+
+app.get('/analytics/timeseries', (req, res) => {
+  const rows = db.prepare(`
+    SELECT 
+      DATE(COALESCE(read_at, delivered_at, sent_at)) AS day,
+      SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END)        AS sent,
+      SUM(CASE WHEN wa_status='delivered' THEN 1 ELSE 0 END)AS delivered,
+      SUM(CASE WHEN wa_status='read' THEN 1 ELSE 0 END)     AS read,
+      SUM(CASE WHEN status='error' THEN 1 ELSE 0 END)       AS errors
+    FROM jobs
+    WHERE sent_at IS NOT NULL
+    GROUP BY day
+    ORDER BY day
+  `).all()
+
+  res.json({ ok: true, rows })
+})
+
+/***********************************************/
+/* Envio de mails */
+import xlsx from 'xlsx'
+
+// Iniciar envío masivo de emails
+app.post('/mail/start', async (req, res) => {
+  const { templateHTML, perEmailDelayMs = 0, batchSize = 50, batchPauseMs = 0 } = req.body
+
+  if (!templateHTML || typeof templateHTML !== 'string') {
+    return res.status(400).json({ error: 'Falta plantilla HTML.' })
+  }
+
+  const smtp = db.prepare("SELECT * FROM mail_settings WHERE id=1").get()
+  if (!smtp) {
+    return res.status(400).json({ error: 'Config SMTP no encontrada.' })
+  }
+
+  // Configuración SMTP para nodemailer (⚠ corrige nombres de columnas)
+  const transporter = nodemailer.createTransport({
+    host: smtp.smtp_host,
+    port: smtp.smtp_port,
+    secure: smtp.secure === 1,   // true para 465
+    auth: {
+      user: smtp.smtp_user,
+      pass: smtp.smtp_pass
+    }
+  })
+
+  mailSendingInProgress = true
+  mailAbort = false
+
+  res.json({ ok: true, started: true })
+
+  try {
+    const getNext = db.prepare("SELECT id, email_to, subject, body_html FROM mail_jobs WHERE status='pending' ORDER BY id ASC LIMIT 1")
+    const markSent = db.prepare("UPDATE mail_jobs SET status='sent',  error_msg=NULL, sent_at=datetime('now','localtime') WHERE id=?")
+    const markErr = db.prepare("UPDATE mail_jobs SET status='error', error_msg=?,   sent_at=NULL WHERE id=?")
+
+    let processedInBatch = 0
+
+    while (!mailAbort) {
+      const row = getNext.get()
+      if (!row) break
+
+      const emailHTML = renderTemplate(templateHTML, {}) || row.body_html || ''
+      const subject = row.subject || 'Mensaje Masivo'
+
+      try {
+        await transporter.sendMail({
+          from: smtp.from_email,
+          to: row.email_to,
+          subject,
+          html: emailHTML
+        })
+        console.log(`📧 Enviado a ${row.email_to} (job #${row.id})`)
+        markSent.run(row.id)
+      } catch (err) {
+        console.error(`❌ Error job #${row.id}:`, err?.message || err)
+        markErr.run(err?.message || String(err), row.id)
+      }
+
+      processedInBatch++
+      if (perEmailDelayMs > 0 && !mailAbort) await sleep(perEmailDelayMs)
+      if (processedInBatch >= batchSize && !mailAbort) {
+        processedInBatch = 0
+        if (batchPauseMs > 0) {
+          console.log(`⏸️ Pausa de lote por ${Math.round(batchPauseMs / 1000)}s`)
+          await sleep(batchPauseMs)
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Error en envío masivo de emails:', err)
+  } finally {
+    mailSendingInProgress = false
+  }
+})
+
+// Obtener configuración actual
+app.get('/mail/settings', (req, res) => {
+  try {
+    const settings = db.prepare(`
+      SELECT smtp_host, smtp_port, smtp_user, smtp_pass, from_email, secure, updated_at
+      FROM mail_settings WHERE id=1
+    `).get()
+    res.json({ ok: true, settings })
+  } catch (e) {
+    res.status(500).json({ error: 'Error obteniendo configuración de mail.' })
+  }
+})
+
+// Actualizar configuración
+app.post('/mail/settings', (req, res) => {
+  const { smtp_host, smtp_port, smtp_user, smtp_pass, from_email, secure } = req.body
+  if (!smtp_host || !smtp_port || !smtp_user || !smtp_pass || !from_email) {
+    return res.status(400).json({ error: 'Faltan campos obligatorios.' })
+  }
+  try {
+    db.prepare(`
+      UPDATE mail_settings SET
+        smtp_host = ?,
+        smtp_port = ?,
+        smtp_user = ?,
+        smtp_pass = ?,
+        from_email = ?,
+        secure = ?,
+        updated_at = datetime('now','localtime')
+      WHERE id = 1
+    `).run(smtp_host, smtp_port, smtp_user, smtp_pass, from_email, secure ? 1 : 0)
+    res.json({ ok: true, message: 'Configuración guardada.' })
+  } catch (e) {
+    res.status(500).json({ error: 'Error guardando configuración.' })
+  }
+})
+
+app.post('/mail/abort', (req, res) => {
+  mailAbort = true
+  res.json({ ok: true, message: 'Se ha solicitado abortar el envío de email.' })
+})
+
+
+// POST /api/wa/sessions
+api.post('/wa/sessions', requireAdmin, async (req, res) => {
+  const { label } = req.body
+  const sessionId = await waManager.createSession(label) // crea carpeta y socket, genera QR
+  const { qr } = await waManager.getQR(sessionId)        // base64 si está en QR_READY
+  res.json({ ok:true, sessionId, qr })
+})
+
+// GET /api/wa/sessions
+api.get('/wa/sessions', requireAuth, (req, res) => {
+  res.json({ ok:true, rows: waManager.list() }) // [{id,label,status,device,created_at}, ...]
+})
+// POST /api/wa/:id/send
+api.post('/wa/:id/send', requireAuth, async (req, res) => {
+  const { id } = req.params
+  const { to, text } = req.body
+  await waManager.sendText(id, to, text)
+  res.json({ ok:true })
+})
+
+
+/*Charbox*/
+function phoneFromJid(jid) {
+  // ej: "5939XXXXXXXX@s.whatsapp.net" -> "5939XXXXXXXX"
+  return String(jid || '').replace(/@.*$/, '');
+}
+
+function getOrCreateThreadByPhone(phone, name = null, createdBy = null) {
+  let th = db.prepare('SELECT * FROM chat_threads WHERE phone=?').get(phone);
+  if (!th) {
+    db.prepare(`
+      INSERT INTO chat_threads (phone, name, created_by, created_at, last_at, unread_count)
+      VALUES (?, ?, ?, datetime('now','localtime'), datetime('now','localtime'), 0)
+    `).run(phone, name, createdBy);
+    th = db.prepare('SELECT * FROM chat_threads WHERE phone=?').get(phone);
+  }
+  return th;
+}
+
+function appendInboundMessage(phone, text, waMessageId = null, name = null) {
+  const th = getOrCreateThreadByPhone(phone, name);
+  db.prepare(`
+    INSERT INTO chat_messages (thread_id, direction, text, wa_message_id, wa_status)
+    VALUES (?, 'in', ?, ?, NULL)
+  `).run(th.id, text || '', waMessageId || null);
+
+  db.prepare(`
+    UPDATE chat_threads
+       SET last_message=?, last_direction='in', last_at=datetime('now','localtime'),
+           unread_count = COALESCE(unread_count,0)+1,
+           name = COALESCE(?, name),
+           updated_at=datetime('now','localtime')
+     WHERE id=?
+  `).run(text || '', name || null, th.id);
+
+  return th.id;
+}
+
+function appendOutboundMessage(threadId, userId, phone, text, waMessageId = null) {
+  db.prepare(`
+    INSERT INTO chat_messages (thread_id, user_id, direction, text, wa_message_id, wa_status)
+    VALUES (?, ?, 'out', ?, ?, 'sent')
+  `).run(threadId, userId, text || '', waMessageId || null);
+
+  db.prepare(`
+    UPDATE chat_threads
+       SET last_message=?, last_direction='out', last_at=datetime('now','localtime'),
+           updated_at=datetime('now','localtime')
+     WHERE id=?
+  `).run(text || '', threadId);
+}
+
+/*Fin chatbox*/
+
+/*Mini chat bot*/
+
+// ====== MINI CHATBOT ======
+function normalizeText(s = '') {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '') // quita acentos
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function ruleBasedReply(userText) {
+  const t = normalizeText(userText);
+
+  // ⚙️ Reglas simples por palabras clave
+  if (/hola|buen dia|buenas|saludos/.test(t)) {
+    return "¡Hola! 👋 Soy el asistente de Médicos en Casa. ¿Te ayudo a **agendar una consulta** a domicilio o por **videollamada**?";
+  }
+
+  if (/precio|costo|valor|cuanto|tarifa/.test(t)) {
+    return "Nuestros **precios** varían según la ciudad y el tipo de consulta (a domicilio o por videollamada). ¿En qué **ciudad** te encuentras? También puedes **agendar directo** en https://medicosencasa.net ✅";
+  }
+
+  if (/agendar|cita|turno|reservar|agenda/.test(t)) {
+    return "Perfecto. Puedes **agendar tu consulta** en minutos aquí: https://medicosencasa.net 📅. Si prefieres, dime tu **barrio/sector** y una **franja horaria** y te ayudo.";
+  }
+
+  if (/direccion|donde estan|ubicacion|sucursal/.test(t)) {
+    return "Somos un servicio **a domicilio** y por **videollamada**, por eso no necesitas acercarte: nosotros vamos o te atendemos online. Agendas en https://medicosencasa.net 🚑💻";
+  }
+
+  if (/emergencia|urgencia|grave|auxilio/.test(t)) {
+    return "Si es una **emergencia**, por favor comunícate con el **911** o dirígete al servicio de urgencias más cercano. Para consultas **no urgentes**, con gusto te agendamos por acá 🙏.";
+  }
+
+  // Sin match → no respondas automáticamente (evita respuestas fuera de contexto)
+  return null;
+}
+
+function appendBotMessage(threadId, phone, text, waMessageId = null) {
+  db.prepare(`
+    INSERT INTO chat_messages (thread_id, user_id, direction, text, wa_message_id, wa_status, from_bot)
+    VALUES (?, NULL, 'out', ?, ?, 'sent', 1)
+  `).run(threadId, text || '', waMessageId || null);
+
+  db.prepare(`
+    UPDATE chat_threads
+       SET last_message=?, last_direction='out', last_at=datetime('now','localtime'),
+           updated_at=datetime('now','localtime')
+     WHERE id=?
+  `).run(text || '', threadId);
+}
+
+/**
+ * Decide si el bot debe contestar y manda el mensaje.
+ * Reglas:
+ *  - Solo si el hilo tiene bot_enabled=1
+ *  - Throttle: si lo último fue 'out' hace < 2 min, NO responde (evita spam)
+ *  - Solo responde si hay match en ruleBasedReply
+ */
+async function maybeAutoReply(phone, userText) {
+  try {
+    const th = getOrCreateThreadByPhone(phone);
+    const thread = db.prepare('SELECT * FROM chat_threads WHERE id=?').get(th.id);
+    if (!thread?.bot_enabled) return;
+
+    // Throttle por últimos 2 minutos si lo último fue 'out'
+    const last = db.prepare(`
+      SELECT direction, created_at FROM chat_messages 
+      WHERE thread_id=? ORDER BY id DESC LIMIT 1
+    `).get(th.id);
+
+    if (last && last.direction === 'out') {
+      const diffMs = Date.now() - new Date((last.created_at || '').replace(' ', 'T')).getTime();
+      if (!isNaN(diffMs) && diffMs < 120000) return; // < 2 min
+    }
+
+    const reply = ruleBasedReply(userText);
+    if (!reply) return; // no match → no auto
+
+    if (!isConnected || !sockGlobal) return;
+    const jid = `${phone}@s.whatsapp.net`;
+
+    const r = await sockGlobal.sendMessage(jid, { text: reply });
+    const waId = r?.key?.id || null;
+    appendBotMessage(th.id, phone, reply, waId);
+    console.log('[BOT][OUT]', phone, reply);
+  } catch (e) {
+    console.error('[BOT][ERROR]', e);
+  }
+}
+
+/*FIn de chat bot*/
+
+
+/* ---------- Server ---------- */
+const PORT = Number(process.env.PORT || 3001)
+app.listen(PORT, () => {
+  console.log(`Servidor API iniciado en http://localhost:${PORT}`)
+})

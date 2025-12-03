@@ -1,0 +1,17 @@
+{
+  "error": {
+    "data": null,
+    "isBoom": true,
+    "isServer": false,
+    "output": {
+      "statusCode": 401,
+      "payload": {
+        "statusCode": 401,
+        "error": "Unauthorized",
+        "message": "Intentional Logout"
+      },
+      "headers": {}
+    }
+  },
+  "date": "2025-12-02T14:02:55.466Z"
+}

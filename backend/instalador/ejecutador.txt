@@ -1,0 +1,59 @@
+sudo bash /tmp/install-wa.sh \
+  --domain midominio.com \
+  --api-domain api.midominio.com \
+  --repo-back https://github.com/TUORG/wa-backend.git \
+  --repo-front https://github.com/TUORG/wa-frontend.git
+
+
+cd /opt/wa/backend
+sudo -u www-data git pull
+sudo -u www-data npm ci
+sudo systemctl restart wa-back
+
+cd /opt/wa/frontend
+sudo -u www-data git pull
+sudo -u www-data npm ci
+sudo -u www-data npm run build
+sudo nginx -t && sudo systemctl reload nginx
+
+
+
+
+
+sudo bash install-wa-ssh.sh
+
+1.2 Windows (Server 2019/2022 / 10/11) — install-wa-ssh.ps1
+
+param(
+  [string]$Domain="midominio.com",
+  [string]$ApiDomain="api.midominio.com",
+  [string]$RepoBackend="git@github.com:TUORG/wa-backend.git",
+  [string]$RepoFrontend="git@github.com:TUORG/wa-frontend.git",
+  [string]$InstallRoot="C:\wa",
+  [string]$NodeVersion="20"
+)
+
+$ErrorActionPreference="Stop"
+
+Write-Host "==> Node, Git, IIS ARR + URL Rewrite, NSSM" -ForegroundColor Cyan
+# (igual a tu script anterior; omito partes repetidas por brevedad)
+# Asegúrate de tener Git y Node instalados (winget o MSI)
+
+Write-Host "==> Preparar SSH known_hosts para github.com"
+$sshDir = "$env:USERPROFILE\.ssh"
+if (!(Test-Path $sshDir)) { New-Item -ItemType Directory -Path $sshDir | Out-Null }
+$kh = Join-Path $sshDir "known_hosts"
+if (!(Test-Path $kh) -or -not (Select-String -Path $kh -Pattern "github.com" -Quiet)) {
+  $key = (ssh-keyscan github.com 2>$null)
+  $key | Out-File -FilePath $kh -Append -Encoding ascii
+}
+
+Write-Host "==> Clonar repos privados via SSH"
+git clone $RepoBackend "$InstallRoot\backend"
+git clone $RepoFrontend "$InstallRoot\frontend"
+
+Write-Host "==> npm ci + .env + build + NSSM + IIS ARR"
+# (reusa exactamente tu guía Windows previa; solo cambia las URLs a SSH)
+# Path NSSM, servicio wa-back, sitios wa-frontend/wa-api con ARR + Reverse Proxy
+
+Write-Host "✅ Listo en Windows con repos privados por SSH"

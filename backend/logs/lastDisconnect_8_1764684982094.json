@@ -1,0 +1,17 @@
+{
+  "error": {
+    "data": null,
+    "isBoom": true,
+    "isServer": false,
+    "output": {
+      "statusCode": 408,
+      "payload": {
+        "statusCode": 408,
+        "error": "Request Time-out",
+        "message": "QR refs attempts ended"
+      },
+      "headers": {}
+    }
+  },
+  "date": "2025-12-02T14:16:22.092Z"
+}

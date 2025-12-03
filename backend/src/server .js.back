@@ -1,0 +1,486 @@
+// src/server.js
+import "dotenv/config";
+import express from "express";
+import cors from "cors";
+import bcrypt from "bcryptjs";
+import path from "path";
+import fs from "fs";
+import jwt from "jsonwebtoken";
+
+import { env } from "./config/env.js";
+import { db, migrate } from "./db/index.js";
+import { startWhatsAppFor, getStatesSnapshot } from "./wa/baileys.js";
+import reportsRouter from "./api/reports.js";
+
+import { httpLogger, logger } from "./logger.js";
+import logsRouter from "./routes/logs.js"; // el router de /logs que te pasé
+
+const app = express();
+app.use(express.json());
+app.use(httpLogger); // ⬅️ registra cada request
+
+/* -------------------------------------------------------
+   1) CORS
+-------------------------------------------------------- */
+const ORIGINS = (
+  process.env.CORS_ORIGINS ||
+  process.env.CORS_ORIGIN ||
+  [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+  ].join(",")
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+/*
+const corsOptions = {
+  origin(origin, cb) {
+    // Permite llamadas sin origin (curl/extensiones)
+    if (!origin) return cb(null, true)
+    if (ORIGINS.includes(origin)) return cb(null, true)
+    return cb(new Error(`Origin ${origin} not allowed by CORS`))
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'Cache-Control',
+    'Pragma',
+    'X-Requested-With',
+    'If-None-Match',
+    'If-Modified-Since',
+  ],
+  optionsSuccessStatus: 204,
+}
+*/
+// CORS PERMISIVO (acepta cualquier origen)
+const corsOptions = {
+  // Con true, cors refleja automáticamente el Origin recibido (válido con credentials)
+  origin: (_origin, cb) => cb(null, true),
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "Cache-Control",
+    "Pragma",
+    "X-Requested-With",
+    "If-None-Match",
+    "If-Modified-Since",
+  ],
+  optionsSuccessStatus: 204,
+};
+
+app.use(cors(corsOptions));
+// ¡OJO! RegExp real, NO cadena. Esto es compatible con path-to-regexp v6.
+app.options(/.*/, cors(corsOptions));
+
+/* -------------------------------------------------------
+   2) Body parsers
+-------------------------------------------------------- */
+app.use(express.json({ limit: "5mb" }));
+app.use(express.urlencoded({ extended: true }));
+
+app.use("/api/reports", reportsRouter);
+
+/* -------------------------------------------------------
+   2.1) MEDIA PROTEGIDA POR TOKEN (antes de routers)
+-------------------------------------------------------- */
+const storageDir = path.join(process.cwd(), "storage");
+const JWT_SECRET =
+  env.JWT_SECRET || process.env.JWT_SECRET || "change-me-in-env";
+
+function getBearer(req) {
+  const h = String(req.headers.authorization || "");
+  const [, token] = h.match(/^Bearer\s+(.+)/i) || [];
+  return token || null;
+}
+
+function verifyToken(req, res, next) {
+  try {
+    const token = req.query.t || getBearer(req);
+    if (!token) return res.status(401).json({ error: "No token" });
+    const payload = jwt.verify(String(token), JWT_SECRET);
+    req.user = payload;
+    return next();
+  } catch (e) {
+    const msg =
+      e?.name === "TokenExpiredError" ? "Token expired" : "Invalid token";
+    return res.status(401).json({ error: msg });
+  }
+}
+
+// sanea la ruta pedida para evitar path traversal
+function sanitizeRel(p) {
+  return path
+    .normalize(decodeURIComponent(p || ""))
+    .replace(/^(\.\.(\/|\\|$))+/g, "")
+    .replace(/^storage[\\/]/i, "")
+    .replace(/\\/g, "/");
+}
+
+function isInside(base, abs) {
+  const rel = path.relative(base, abs);
+  return rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+// Soporte Range (útil para <audio>/<video>)
+function sendWithRange(req, res, absPath, mime) {
+  const stat = fs.statSync(absPath);
+  const size = stat.size;
+  const range = req.headers.range;
+  res.setHeader("Accept-Ranges", "bytes");
+  if (mime) res.type(mime);
+
+  if (!range) {
+    res.setHeader("Content-Length", size);
+    return fs.createReadStream(absPath).pipe(res);
+  }
+
+  const match = range.match(/bytes=(\d*)-(\d*)/);
+  const start = match && match[1] ? parseInt(match[1], 10) : 0;
+  const end = match && match[2] ? parseInt(match[2], 10) : size - 1;
+  if (start >= size || end >= size) {
+    res.status(416).setHeader("Content-Range", `bytes */${size}`).end();
+    return;
+  }
+  res.status(206);
+  res.setHeader("Content-Range", `bytes ${start}-${end}/${size}`);
+  res.setHeader("Content-Length", end - start + 1);
+  fs.createReadStream(absPath, { start, end }).pipe(res);
+}
+
+// ⚠️ IMPORTANTE: nada de '/:rest*' desnudo. Usamos parámetro nombrado ':rest*'
+// Captura tanto /secure-storage/... como /api/secure-storage/...
+app.get(/^\/(?:api\/)?secure-storage\/(.*)$/, verifyToken, (req, res) => {
+  try {
+    const wildcard = req.params[0] ?? ""; // ← el “resto” capturado
+    const rel = sanitizeRel(wildcard);
+    const abs = path.join(storageDir, rel);
+
+    if (!isInside(storageDir, abs)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    if (!fs.existsSync(abs)) {
+      return res.status(404).json({ error: "File not found" });
+    }
+
+    const stat = fs.statSync(abs);
+    if (stat.isDirectory()) {
+      return res.status(403).json({ error: "Directory listing forbidden" });
+    }
+
+    const ext = path.extname(abs).toLowerCase();
+    const mime =
+      ext === ".webp"
+        ? "image/webp"
+        : ext === ".png"
+        ? "image/png"
+        : ext === ".jpg" || ext === ".jpeg"
+        ? "image/jpeg"
+        : ext === ".gif"
+        ? "image/gif"
+        : ext === ".svg"
+        ? "image/svg+xml"
+        : ext === ".ogg" || ext === ".opus"
+        ? "audio/ogg"
+        : ext === ".amr"
+        ? "audio/amr"
+        : ext === ".mp3"
+        ? "audio/mpeg"
+        : ext === ".mp4"
+        ? "video/mp4"
+        : ext === ".webm"
+        ? "video/webm"
+        : ext === ".pdf"
+        ? "application/pdf"
+        : undefined;
+
+    res.setHeader("Cache-Control", "private, max-age=0, must-revalidate");
+    return sendWithRange(req, res, abs, mime);
+  } catch (e) {
+    console.error("[secure-storage] error:", e);
+    return res.status(500).json({ error: "secure storage failed" });
+  }
+});
+
+// (Opcional) Si quisieras dejar /storage público, descomenta esto.
+// app.use(['/storage', '/api/storage'], express.static(storageDir))
+
+/* -------------------------------------------------------
+   3) Migraciones + sanity checks
+-------------------------------------------------------- */
+try {
+  console.log("[DB] Running migrations...");
+  migrate();
+  const hasLeadId = db
+    .prepare(`PRAGMA table_info(chat_threads)`)
+    .all()
+    .some((c) => c.name === "lead_id");
+  if (!hasLeadId) {
+    console.warn("[DB] lead_id missing, adding…");
+    db.exec(`ALTER TABLE chat_threads ADD COLUMN lead_id INTEGER`);
+  }
+  console.log("[DB] Migrations OK");
+} catch (e) {
+  console.error("[DB] Migration error:", e);
+}
+
+/* -------------------------------------------------------
+   3.1) SEED
+-------------------------------------------------------- */
+try {
+  const ADMIN_EMAIL =
+    env.ADMIN_EMAIL || process.env.ADMIN_EMAIL || "admin@demo.com";
+  const ADMIN_PASSWORD =
+    env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD || "admin123";
+  const admin = db
+    .prepare("SELECT id FROM users WHERE email=?")
+    .get(ADMIN_EMAIL);
+  if (!admin) {
+    const hash = bcrypt.hashSync(ADMIN_PASSWORD, 10);
+    db.prepare(
+      "INSERT INTO users (name,email,password_hash,role) VALUES (?,?,?,?)"
+    ).run("Admin", ADMIN_EMAIL, hash, "admin");
+    console.log(`[SEED] Admin: ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}`);
+  }
+  const acc = db.prepare("SELECT id FROM wa_accounts LIMIT 1").get();
+  let accId = acc?.id;
+  if (!accId) {
+    const info = db
+      .prepare(
+        `
+      INSERT INTO wa_accounts (label, phone, provider, status, active)
+      VALUES (?,?,?,?,1)
+    `
+      )
+      .run("Demo (Baileys)", "0000000000", "baileys", "new");
+    accId = info.lastInsertRowid;
+    console.log(`[SEED] WA demo id=${accId}`);
+  }
+  const th = db.prepare("SELECT id FROM chat_threads LIMIT 1").get();
+  if (!th) {
+    const now = new Date().toISOString().slice(0, 19).replace("T", " ");
+    const thread = db
+      .prepare(
+        `
+      INSERT INTO chat_threads
+      (wa_account_id, phone, name, last_message, last_direction, last_at, unread_count, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?)
+    `
+      )
+      .run(
+        accId,
+        "593999999999",
+        "Cliente Demo",
+        "¡Hola!",
+        "in",
+        now,
+        1,
+        now,
+        now
+      );
+    const threadId = thread.lastInsertRowid;
+    db.prepare(
+      `
+      INSERT INTO chat_messages (thread_id, user_id, direction, text, wa_status, created_at)
+      VALUES (?,?,?,?,?, datetime('now','localtime'))
+    `
+    ).run(threadId, null, "in", "¡Hola! Este es un mensaje de prueba.", null);
+    console.log(`[SEED] Thread demo id=${threadId}`);
+  }
+} catch (e) {
+  console.error("[SEED] Error:", e);
+}
+
+// --- DEBUG path-to-regexp: detectar ruta inválida (MEJORADO) ---
+const methodsToWrap = [
+  "get",
+  "post",
+  "put",
+  "patch",
+  "delete",
+  "options",
+  "use",
+  "all",
+];
+
+function pretty(x) {
+  try {
+    if (x instanceof RegExp) return String(x);
+    if (Array.isArray(x)) return JSON.stringify(x);
+    return JSON.stringify(x);
+  } catch {
+    return String(x);
+  }
+}
+
+function logRouteError(scope, method, args, err) {
+  const first = args[0];
+  const msg = `[${scope} ROUTE ERROR] ${method} → ${pretty(first)}`;
+  const stack = String(err?.stack || "")
+    .split("\n")
+    .slice(0, 6)
+    .join("\n");
+  console.error(msg + "\n" + stack + "\n");
+}
+
+for (const m of methodsToWrap) {
+  const orig = app[m].bind(app);
+  app[m] = (...args) => {
+    try {
+      return orig(...args);
+    } catch (e) {
+      logRouteError("APP", m, args, e);
+      throw e;
+    }
+  };
+}
+
+// wrap Router.* ANTES de importar las rutas
+const origRouterFactory = express.Router;
+express.Router = function (...a) {
+  const r = origRouterFactory.apply(express, a);
+  for (const m of methodsToWrap) {
+    const orig = r[m].bind(r);
+    r[m] = (...args) => {
+      try {
+        return orig(...args);
+      } catch (e) {
+        logRouteError("ROUTER", m, args, e);
+        throw e;
+      }
+    };
+  }
+  return r;
+};
+// --- FIN DEBUG ---
+
+/* -------------------------------------------------------
+   4) Health
+-------------------------------------------------------- */
+app.get("/health", (_req, res) => res.json({ ok: true }));
+
+/* -------------------------------------------------------
+   5) Rutas
+-------------------------------------------------------- */
+console.log("1");
+const { default: authRoutes } = await import("./routes/auth.routes.js");
+console.log("2");
+const { default: waRoutes } = await import("./routes/wa.routes.js");
+console.log("3");
+const { default: usersRoutes } = await import("./routes/users.routes.js");
+console.log("5");
+const { default: chatRoutes } = await import("./routes/chat.routes.js");
+console.log("5");
+const { default: MailRoutes } = await import("./routes/mail.routes.js");
+
+app.use(authRoutes);
+app.use("/", waRoutes);
+app.use("/", usersRoutes);
+app.use("/", chatRoutes);
+app.use("/", MailRoutes);
+
+/* -------------------------------------------------------
+   5.1) Debug
+-------------------------------------------------------- */
+app.get("/__debug/baileys", (_req, res) => {
+  try {
+    res.json({ states: getStatesSnapshot() });
+  } catch {
+    res.status(500).json({ error: "debug baileys failed" });
+  }
+});
+
+app.get("/__debug/threads", (_req, res) => {
+  try {
+    const rows = db
+      .prepare(
+        `
+      SELECT id, wa_account_id, phone, name, last_message, last_direction, last_at, unread_count
+      FROM chat_threads
+      ORDER BY last_at DESC, updated_at DESC
+      LIMIT 50
+    `
+      )
+      .all();
+    res.json({ rows });
+  } catch {
+    res.status(500).json({ error: "debug threads failed" });
+  }
+});
+
+app.get("/__debug/messages", (req, res) => {
+  try {
+    const threadId = Number(req.query.thread_id || 0);
+    if (!threadId)
+      return res.status(400).json({ error: "thread_id requerido" });
+    const rows = db
+      .prepare(
+        `
+      SELECT id, direction, text, wa_message_id, wa_status, created_at
+      FROM chat_messages
+      WHERE thread_id=?
+      ORDER BY datetime(created_at) ASC, id ASC
+      LIMIT 100
+    `
+      )
+      .all(threadId);
+    res.json({ rows });
+  } catch {
+    res.status(500).json({ error: "debug messages failed" });
+  }
+});
+
+/* -------------------------------------------------------
+   6) Not found + errors
+-------------------------------------------------------- */
+app.use((req, res) => res.status(404).json({ error: "Not found" }));
+app.use((err, _req, res, _next) => {
+  if (String(err?.message || "").includes("not allowed by CORS")) {
+    return res.status(403).json({ error: "CORS blocked", detail: err.message });
+  }
+  console.error("[SERVER ERROR]", err);
+  res.status(500).json({ error: "Internal Server Error" });
+});
+
+/* -------------------------------------------------------
+   7) Boot
+-------------------------------------------------------- */
+/* -------------------------------------------------------
+   7) Boot
+-------------------------------------------------------- */
+const PORT = Number(process.env.PORT || 3001);
+const HOST = process.env.HOST || "0.0.0.0"; // <= clave
+
+app.listen(PORT, HOST, async () => {
+  console.log(`API listening on http://${HOST}:${PORT}`);
+  console.log("[CORS] Allowed origins:", ORIGINS);
+  if (
+    String(process.env.AUTO_START_BAILEYS || "false").toLowerCase() === "true"
+  ) {
+    try {
+      const acc = db
+        .prepare(
+          `
+        SELECT id FROM wa_accounts
+        WHERE provider='baileys' AND status='active'
+        ORDER BY id LIMIT 1
+      `
+        )
+        .get();
+      if (acc?.id) {
+        console.log(`[BOOT] Iniciando Baileys para cuenta id=${acc.id} ...`);
+        await startWhatsAppFor(acc.id);
+      } else {
+        console.log("[BOOT] No hay cuentas Baileys activas para iniciar");
+      }
+    } catch (e) {
+      console.error("[BOOT] Error iniciando Baileys:", e);
+    }
+  }
+});

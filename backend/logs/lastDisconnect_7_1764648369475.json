@@ -1,0 +1,22 @@
+{
+  "error": {
+    "data": {
+      "tag": "conflict",
+      "attrs": {
+        "type": "device_removed"
+      }
+    },
+    "isBoom": true,
+    "isServer": false,
+    "output": {
+      "statusCode": 401,
+      "payload": {
+        "statusCode": 401,
+        "error": "Unauthorized",
+        "message": "Stream Errored (conflict)"
+      },
+      "headers": {}
+    }
+  },
+  "date": "2025-12-02T04:06:09.472Z"
+}

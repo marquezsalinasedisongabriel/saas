@@ -1,0 +1,22 @@
+{
+  "error": {
+    "data": {
+      "tag": "stream:error",
+      "attrs": {
+        "code": "515"
+      }
+    },
+    "isBoom": true,
+    "isServer": true,
+    "output": {
+      "statusCode": 515,
+      "payload": {
+        "statusCode": 515,
+        "error": "Unknown",
+        "message": "Stream Errored (restart required)"
+      },
+      "headers": {}
+    }
+  },
+  "date": "2025-12-02T11:42:15.655Z"
+}

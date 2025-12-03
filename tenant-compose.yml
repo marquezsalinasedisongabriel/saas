@@ -1,0 +1,110 @@
+version: "3.9"
+
+networks:
+  web:
+    external: true
+  back:
+    driver: bridge
+
+services:
+  web:
+    image: ${WEB_IMAGE_REPO}:${FRONT_TAG}
+    env_file:
+      - ${ENV_FILE}
+    environment:
+      - NODE_ENV=production
+      - APP_URL=https://${WEB_HOST}
+      - API_URL=https://${API_HOST}
+      - REACT_APP_API_BASE=${API_URL}   # ⇦ el frontend usará la API pública
+    networks:
+      - web
+      - back
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=web
+
+      # redirección http → https
+      - traefik.http.middlewares.${SLUG}-redir.redirectscheme.scheme=https
+
+      # Router HTTPS
+      - traefik.http.routers.${SLUG}-web.rule=Host(`${WEB_HOST}`)
+      - traefik.http.routers.${SLUG}-web.entrypoints=https
+      - traefik.http.routers.${SLUG}-web.tls.certresolver=letsencrypt
+      - traefik.http.routers.${SLUG}-web.service=${SLUG}-web
+
+      # Service del frontend (puerto interno del contenedor web)
+      - traefik.http.services.${SLUG}-web.loadbalancer.server.port=80
+      - traefik.http.services.${SLUG}-web.loadbalancer.server.scheme=http
+
+      # Router HTTP (redirige)
+      - traefik.http.routers.${SLUG}-web-http.rule=Host(`${WEB_HOST}`)
+      - traefik.http.routers.${SLUG}-web-http.entrypoints=http
+      - traefik.http.routers.${SLUG}-web-http.middlewares=${SLUG}-redir@docker
+
+  api:
+    image: ${API_IMAGE_REPO}:${API_TAG}
+    env_file:
+      - ${ENV_FILE}
+    environment:
+      - PORT=3001          # puerto REAL donde escucha tu API
+      - HOST=0.0.0.0       # asegúrate que tu app lo respete (Express, etc.)
+    networks:
+      - web
+      - back
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=web
+
+      # Router HTTPS (dominio del API)
+      - traefik.http.routers.${SLUG}-api.rule=Host(`${API_HOST}`)
+      - traefik.http.routers.${SLUG}-api.entrypoints=https
+      - traefik.http.routers.${SLUG}-api.tls.certresolver=letsencrypt
+      # (opcional; Traefik asigna el service por defecto si no se especifica)
+      - traefik.http.routers.${SLUG}-api.service=${SLUG}-api
+
+      # Service: puerto interno correcto + esquema http
+      - traefik.http.services.${SLUG}-api.loadbalancer.server.port=3001
+      - traefik.http.services.${SLUG}-api.loadbalancer.server.scheme=http
+
+      # Router HTTP → redirección (tu middleware existente)
+      - traefik.http.routers.${SLUG}-api-http.rule=Host(`${API_HOST}`)
+      - traefik.http.routers.${SLUG}-api-http.entrypoints=http
+      - traefik.http.routers.${SLUG}-api-http.middlewares=${SLUG}-redir@docker
+ 
+  flow:
+    image: ${N8N_IMAGE_REPO}:${N8N_TAG}
+    env_file:
+      - ${ENV_FILE}
+    environment:
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE}
+      - TZ=${TZ}
+      - N8N_PROTOCOL=https
+      - N8N_HOST=${FLOW_HOST}
+      - N8N_PORT=5678
+      - WEBHOOK_URL=https://${FLOW_HOST}
+      - N8N_DIAGNOSTICS_ENABLED=${N8N_DIAGNOSTICS_ENABLED}
+      - N8N_HEALTHCHECK_ACTIVE=${N8N_HEALTHCHECK_ACTIVE}
+      - N8N_SECURE_COOKIE=${N8N_SECURE_COOKIE}
+    volumes:
+      - /opt/saas/data/n8n/${SLUG}:/home/node/.n8n
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:5678/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    networks:
+      - web
+      - back
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=web
+
+      - traefik.http.routers.${SLUG}-flow.rule=Host(`${FLOW_HOST}`)
+      - traefik.http.routers.${SLUG}-flow.entrypoints=https
+      - traefik.http.routers.${SLUG}-flow.tls.certresolver=letsencrypt
+      - traefik.http.routers.${SLUG}-flow.service=${SLUG}-flow
+      - traefik.http.services.${SLUG}-flow.loadbalancer.server.port=5678
+
+      - traefik.http.routers.${SLUG}-flow-http.rule=Host(`${FLOW_HOST}`)
+      - traefik.http.routers.${SLUG}-flow-http.entrypoints=http
+      - traefik.http.routers.${SLUG}-flow-http.middlewares=${SLUG}-redir@docker
